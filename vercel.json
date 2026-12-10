@@ -1,0 +1,1 @@
+{"$schema":"https://json.schemastore.org/vercel","buildCommand":"npm run build","framework":"vite","outputDirectory":"dist"}
