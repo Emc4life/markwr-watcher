@@ -1,18 +1,19 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-Activity,
-ArrowDown,
-ArrowLeft,
-ArrowUp,
-CircleCheck,
-CircleX,
-Minus,
-RefreshCw,
-Repeat,
-TrendingDown,
-TrendingUp,
-TriangleAlert,
+  Activity,
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  CircleCheck,
+  CircleX,
+  Info,
+  Minus,
+  RefreshCw,
+  Repeat,
+  TrendingDown,
+  TrendingUp,
+  TriangleAlert,
 } from "lucide-react";
 import { fetchMarkets, type MarketData } from "./api";
 import { withYesHistory } from "./kalshi";
@@ -24,6 +25,7 @@ import {
 } from "./analysis";
 import { CandleChart } from "./CandleChart";
 import { Sparkline } from "./Sparkline";
+import { DonateButton, Welcome } from "./Welcome";
 import {
 fmtAgo,
 fmtCents,
@@ -1394,6 +1396,27 @@ export function App() {
   const nowSec = useNowSec();
   const [selected, setSelected] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("all");
+  const [showWelcome, setShowWelcome] = useState(false);
+  // First visit only: the welcome tutorial appears once, until it is
+  // dismissed. "How it works" in the header brings it back any time.
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem("mw-welcomed-v1") !== "1") {
+        setShowWelcome(true);
+      }
+    } catch {
+      setShowWelcome(true);
+    }
+  }, []);
+  const handleCloseWelcome = useCallback(() => {
+    try {
+      window.localStorage.setItem("mw-welcomed-v1", "1");
+    } catch {
+      // Private mode or blocked storage: the tutorial just shows
+      // again next visit; nothing else breaks.
+    }
+    setShowWelcome(false);
+  }, []);
   const query = useQuery({
     queryKey: ["markets"],
     queryFn: fetchMarkets,
@@ -1441,28 +1464,42 @@ export function App() {
       />
       <main className="mx-auto w-full max-w-6xl px-3 pb-6 sm:px-4">
         <div className="flex items-center justify-between gap-2 py-3">
-          <div className="flex items-center gap-2 font-mono text-xs text-[var(--dim)]">
-            <span className="live-dot inline-block h-2 w-2 rounded-full bg-[var(--up)]" />
-            <span>
+          <div className="flex min-w-0 items-center gap-2 font-mono text-xs text-[var(--dim)]">
+            <span className="live-dot inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--up)]" />
+            <span className="truncate">
               LIVE · 15-minute candles · refreshing every 10 seconds
               {latestAsOf
                 ? ` · updated ${fmtTimeSec(Date.parse(latestAsOf) / 1000)}`
                 : ""}
             </span>
           </div>
-          <button
-            type="button"
-            aria-label="Refresh market data now"
-            onClick={() => void query.refetch()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 font-mono text-xs font-semibold text-[var(--text)]"
-          >
-            <RefreshCw
-              size={14}
-              aria-hidden
-              className={query.isFetching ? "animate-spin" : undefined}
-            />
-            Refresh
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowWelcome(true)}
+              aria-label="How it works — reopen the welcome tutorial"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 font-mono text-xs font-semibold text-[var(--text)]"
+            >
+              <Info size={14} aria-hidden />
+              <span className="hidden min-[480px]:inline">
+                How it works
+              </span>
+            </button>
+            <DonateButton />
+            <button
+              type="button"
+              aria-label="Refresh market data now"
+              onClick={() => void query.refetch()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 font-mono text-xs font-semibold text-[var(--text)]"
+            >
+              <RefreshCw
+                size={14}
+                aria-hidden
+                className={query.isFetching ? "animate-spin" : undefined}
+              />
+              Refresh
+            </button>
+          </div>
         </div>
 
         {anyStale && (
@@ -1558,9 +1595,13 @@ export function App() {
               follows Kalshi. Prices: Yahoo Finance and Kalshi. Calls
               are a reading of the charts, not financial advice.
             </p>
+            <p className="mt-3 text-center font-mono text-xs text-[var(--dim)]">
+              Educational tool — not financial advice.
+            </p>
           </>
         )}
       </main>
+      {showWelcome && <Welcome onClose={handleCloseWelcome} />}
     </div>
   );
 }
