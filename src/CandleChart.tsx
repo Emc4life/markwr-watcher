@@ -203,6 +203,16 @@ export const CandleChart = memo(function CandleChart({
   const ticks = [0.15, 0.42, 0.68, 0.93].map((f) => min + (max - min) * f);
   const visibleCount = Math.max(1, lastIdx - firstIdx + 1);
   const timeEvery = Math.max(1, Math.floor(visibleCount / 4));
+  // The right edge always labels the last visible candle, so the axis
+  // never looks hours behind the live round. When that candle is the
+  // newest one it is marked "· now" and drawn brighter below.
+  const lastVisibleCandle = candles[lastIdx];
+  const rightLabel = lastVisibleCandle
+    ? fmtClock(lastVisibleCandle.t) + (lastVisible ? " · now" : "")
+    : null;
+  // Approx rendered width of that label (11px JetBrains Mono), used to
+  // keep the spaced labels from running into it.
+  const rightLabelW = rightLabel ? rightLabel.length * 6.6 : 0;
   const zoomed = view != null && (eff.count < n - 0.001 || eff.start > 0.001);
 
   const emaPath = (arr: number[]) => {
@@ -455,28 +465,53 @@ export const CandleChart = memo(function CandleChart({
         </g>
       )}
 
-      {showTimeAxis &&
-        visible.map(({ c, i }) =>
-          (i - firstIdx) % timeEvery === 0 ? (
+      {showTimeAxis && (
+        <>
+          {visible.map(({ c, i }) => {
+            if ((i - firstIdx) % timeEvery !== 0) return null;
+            if (i !== firstIdx) {
+              // Skip a spaced label that would run into the right-edge
+              // label (or duplicate it at the last visible candle).
+              const labelRight =
+                i >= lastIdx - timeEvery + 1
+                  ? Math.min(xAt(i), plotW - 2)
+                  : xAt(i) + 26;
+              if (labelRight > plotW - 2 - rightLabelW - 6) return null;
+            }
+            return (
+              <text
+                key={`t${i}`}
+                x={i === firstIdx ? 2 : Math.min(xAt(i), plotW - 2)}
+                y={H - 5}
+                fontSize={11}
+                fill="var(--dim)"
+                textAnchor={
+                  i === firstIdx
+                    ? "start"
+                    : i >= lastIdx - timeEvery + 1
+                      ? "end"
+                      : "middle"
+                }
+                fontFamily="JetBrains Mono, monospace"
+              >
+                {fmtClock(c.t)}
+              </text>
+            );
+          })}
+          {rightLabel && (
             <text
-              key={`t${i}`}
-              x={i === firstIdx ? 2 : Math.min(xAt(i), plotW - 2)}
+              x={plotW - 2}
               y={H - 5}
               fontSize={11}
-              fill="var(--dim)"
-              textAnchor={
-                i === firstIdx
-                  ? "start"
-                  : i >= lastIdx - timeEvery + 1
-                    ? "end"
-                    : "middle"
-              }
+              fill={lastVisible ? "var(--text)" : "var(--dim)"}
+              textAnchor="end"
               fontFamily="JetBrains Mono, monospace"
             >
-              {fmtClock(c.t)}
+              {rightLabel}
             </text>
-          ) : null,
-        )}
+          )}
+        </>
+      )}
     </svg>
   );
 
