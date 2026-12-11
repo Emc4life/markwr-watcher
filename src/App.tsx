@@ -28,9 +28,14 @@ import {
   learningNote,
   liveCandles,
   scorecardLine,
+  sharedAccuracy,
+  sharedHoldLine,
+  sharedScorecardLine,
   useCallLearning,
+  useSharedStats,
   type ConfirmedCall,
   type LearningState,
+  type SharedStats,
   type StrengthBucket,
 } from "./learning";
 import {
@@ -1061,6 +1066,7 @@ function MarketDetail({
   display = null,
   hold = null,
   learning,
+  shared = null,
 }: {
   m: MarketData;
   onBack: () => void;
@@ -1070,6 +1076,8 @@ function MarketDetail({
   hold?: string | null;
   /** The on-device outcome log, for the accuracy notes. */
   learning: LearningState;
+  /** The shared aggregates, when the server has any — preferred. */
+  shared?: SharedStats | null;
 }) {
   const nowSec = useNowSec();
   const candles = useMemo(() => liveCandles(m), [m]);
@@ -1194,13 +1202,11 @@ function MarketDetail({
         )}
       </div>
 
-      <KalshiPanel m={m} a={a} />
-
       <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-2">
         <CandleChart
           symbol={m.symbol}
           candles={candles.slice(-96)}
-          height={420}
+          height={560}
           showVolume
           showEma
           showTimeAxis
@@ -1216,6 +1222,8 @@ function MarketDetail({
           <span>15-minute candles</span>
         </div>
       </div>
+
+      <KalshiPanel m={m} a={a} />
 
       <section
         aria-label="Why this call"
@@ -1358,9 +1366,23 @@ function MarketDetail({
         </div>
         <div className="mt-4 border-t border-[var(--border)] pt-3">
           <h4 className="text-sm font-bold text-[var(--text)]">
-            What past calls on this device did
+            {shared != null && shared.total > 0
+              ? "What past calls did (from all devices)"
+              : "What past calls on this device did"}
           </h4>
-          {learning.outcomes.length === 0 ? (
+          {shared != null && shared.total > 0 ? (
+            (["Strong", "Medium", "Weak"] as StrengthBucket[]).map((b) => {
+              const s = sharedAccuracy(shared, b);
+              if (!s || s.total === 0) return null;
+              return (
+                <p key={b} className="mt-1 text-sm text-[var(--dim)]">
+                  {s.total >= 3
+                    ? `${b} calls have been right ${s.right} out of ${s.total} times.`
+                    : `${b} calls: not enough yet — ${s.total} finished so far.`}
+                </p>
+              );
+            })
+          ) : learning.outcomes.length === 0 ? (
             <p className="mt-1 text-sm text-[var(--dim)]">
               No finished calls yet on this device — come back after a
               few 15-minute windows close and the app will start keeping
@@ -1549,7 +1571,15 @@ export function App() {
   // call — it only changes sides after the new direction shows up
   // on 2 polls in a row.
   const { learning, confirmed, clear } = useCallLearning(markets);
-  const scoreText = scorecardLine(learning);
+  // Shared learning: the server watches every window for all
+  // visitors. Its numbers win when they exist; the on-device log is
+  // the fallback.
+  const shared = useSharedStats();
+  const scoreText = sharedScorecardLine(shared) ?? scorecardLine(learning);
+  const holdFor = (symbol: string): string | null =>
+    sharedHoldLine(shared, symbol) ??
+    holdLine(learning, symbol) ??
+    learningNote(learning, symbol);
   const visible =
     tab === "all" ? markets : markets.filter((x) => x.kind === tab);
   const selectedMarket = selected
@@ -1625,11 +1655,9 @@ export function App() {
             m={selectedMarket}
             onBack={handleBack}
             display={confirmed.get(selectedMarket.symbol) ?? null}
-            hold={
-              holdLine(learning, selectedMarket.symbol) ??
-              learningNote(learning, selectedMarket.symbol)
-            }
+            hold={holdFor(selectedMarket.symbol)}
             learning={learning}
+            shared={shared}
           />
         ) : query.isPending ? (
           <div className="py-16 text-center">
@@ -1699,10 +1727,7 @@ export function App() {
                   m={m}
                   onSelect={handleSelect}
                   display={confirmed.get(m.symbol) ?? null}
-                  hold={
-                    holdLine(learning, m.symbol) ??
-                    learningNote(learning, m.symbol)
-                  }
+                  hold={holdFor(m.symbol)}
                 />
               ))}
             </div>

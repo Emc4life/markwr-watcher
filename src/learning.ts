@@ -10,92 +10,61 @@
 //   - flip confirmation: once a call is live, the DISPLAYED call only
 //     changes sides after the new direction shows up on 2 data polls
 //     in a row, so one wobbly reading cannot flip the card.
+//
+// The pure helpers live in ./learning-core (shared with the
+// server-side recorder); this file owns the browser storage and the
+// React hooks. The shared server-side stats (from /api/learning) are
+// fetched by useSharedStats below and preferred when they exist —
+// the on-device numbers remain the fallback.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { analyze, type Candle, type KalshiSignal } from "./analysis";
+import { analyze } from "./analysis";
 import type { MarketData } from "./api";
+import {
+  fetchSharedStats,
+  flipBucket,
+  isCallLive,
+  kalshiSignal,
+  liveCandles,
+  type CallDir,
+  type ConfirmedCall,
+  type FlipBucket,
+  type LearningState,
+  type SharedStats,
+  type StrengthBucket,
+  type WindowOutcome,
+} from "./learning-core";
+
+// Re-exported so existing imports from "./learning" keep working.
+export {
+  accuracyByConfidence,
+  flipBucket,
+  holdLine,
+  holdStats,
+  isCallLive,
+  kalshiSignal,
+  learningNote,
+  liveCandles,
+  scorecardLine,
+  sharedAccuracy,
+  sharedHoldLine,
+  sharedScorecardLine,
+} from "./learning-core";
+export type {
+  BucketStats,
+  CallDir,
+  ConfirmedCall,
+  FlipBucket,
+  HoldStats,
+  LearningState,
+  SharedStats,
+  StrengthBucket,
+  WindowOutcome,
+} from "./learning-core";
+
+const MAX_OUTCOMES = 500;
 
 export const LEARNING_KEY = "mw-learning-v1";
-const MAX_OUTCOMES = 500;
-const MIN_SAMPLES = 3;
-
-export type CallDir = "up" | "down";
-export type StrengthBucket = "Weak" | "Medium" | "Strong";
-export type FlipBucket = "low" | "medium" | "high";
-
-export interface WindowOutcome {
-  s: string; // market symbol
-  w: number; // window start, epoch seconds
-  first: CallDir; // call direction when it first went live
-  final: CallDir; // call direction at the close
-  conf: StrengthBucket; // confidence bucket at first-live
-  flip: FlipBucket; // flip-risk bucket at first-live
-  flips: number; // confirmed flips after going live
-  out: CallDir; // actual outcome: closed candle's close vs its open
-}
-
-export interface LearningState {
-  outcomes: WindowOutcome[];
-}
-
-export interface ConfirmedCall {
-  direction: CallDir | null;
-  flipFrom: CallDir | null;
-  flipAt: number | null; // epoch seconds the confirmed flip happened
-}
-
-export function flipBucket(flipRisk: number): FlipBucket {
-  return flipRisk >= 65 ? "high" : flipRisk >= 40 ? "medium" : "low";
-}
-
-/** The call is live from 5 minutes into the window until it closes. */
-export function isCallLive(nowSec: number): boolean {
-  const elapsed = nowSec - Math.floor(nowSec / 900) * 900;
-  return elapsed >= 300 && elapsed < 900;
-}
-
-/**
- * Fold the latest traded price into the forming 15-minute candle so
- * the chart moves with the feed between Yahoo's own candle updates.
- * If the trade time has rolled into the next 15-minute window, start
- * that candle.
- */
-export function liveCandles(m: MarketData): Candle[] {
-  const cs: Candle[] = m.candles.map((c) => ({ ...c }));
-  if (m.price == null || m.marketTime == null || cs.length === 0) return cs;
-  const price = m.price;
-  const mt = m.marketTime;
-  const lastC = cs[cs.length - 1];
-  if (!lastC) return cs;
-  if (mt >= lastC.t && mt < lastC.t + 900) {
-    lastC.c = price;
-    lastC.h = Math.max(lastC.h, price);
-    lastC.l = Math.min(lastC.l, price);
-  } else if (mt >= lastC.t + 900) {
-    const t = Math.floor(mt / 900) * 900;
-    cs.push({
-      t,
-      o: lastC.c,
-      h: Math.max(lastC.c, price),
-      l: Math.min(lastC.l, price),
-      c: price,
-      v: null,
-    });
-  }
-  return cs;
-}
-
-/** Build the Kalshi signal the trend engine consumes from a market row. */
-export function kalshiSignal(m: MarketData): KalshiSignal | null {
-  const k = m.kalshi;
-  if (!k) return null;
-  return {
-    yesPrice: k.yesPrice,
-    yesStart: k.yesStart,
-    yesChange: k.yesChange,
-    yesTrend: k.yesTrend,
-  };
-}
 
 export function loadLearning(): LearningState {
   try {
@@ -152,68 +121,31 @@ function addOutcome(state: LearningState, o: WindowOutcome): LearningState {
   return { outcomes };
 }
 
-// --- Stats, in plain words --------------------------------------------
+// --- Shared (server-side) stats --------------------------------------
 
-export interface HoldStats {
-  held: number;
-  total: number;
-}
-
-export function holdStats(
-  state: LearningState,
-  symbol?: string,
-): HoldStats {
-  const list = symbol
-    ? state.outcomes.filter((o) => o.s === symbol)
-    : state.outcomes;
-  const held = list.filter((o) => o.first === o.final).length;
-  return { held, total: list.length };
-}
-
-/** "Calls like this one have held 8 times out of 10." — null until
- *  there are enough samples for the number to mean anything. */
-export function holdLine(
-  state: LearningState,
-  symbol: string,
-): string | null {
-  const { held, total } = holdStats(state, symbol);
-  if (total < MIN_SAMPLES) return null;
-  return `Calls like this one have held ${held} time${held === 1 ? "" : "s"} out of ${total}.`;
-}
-
-/** Shown while a market has only 1–2 finished windows: the app is
- *  still learning and the numbers would be noise. */
-export function learningNote(
-  state: LearningState,
-  symbol: string,
-): string | null {
-  const { total } = holdStats(state, symbol);
-  if (total === 0 || total >= MIN_SAMPLES) return null;
-  return "Still learning from past calls — check back after a few windows close.";
-}
-
-export interface BucketStats {
-  right: number;
-  total: number;
-}
-
-/** Of the finished windows where the call first went live with this
- *  confidence, how many pointed the same way the price actually ended. */
-export function accuracyByConfidence(
-  state: LearningState,
-  bucket: StrengthBucket,
-): BucketStats {
-  const list = state.outcomes.filter((o) => o.conf === bucket);
-  const right = list.filter((o) => o.first === o.out).length;
-  return { right, total: list.length };
-}
-
-/** Dashboard scorecard line — null until the first window finishes. */
-export function scorecardLine(state: LearningState): string | null {
-  const { held, total } = holdStats(state);
-  if (total === 0) return null;
-  const flipped = total - held;
-  return `So far on this device: ${total} call${total === 1 ? "" : "s"} finished — ${held} held to the end, ${flipped} flipped.`;
+/**
+ * Fetches the shared aggregates from /api/learning on mount and
+ * every 60 seconds. Returns null until the first successful fetch
+ * with real data — the caller falls back to the on-device numbers.
+ * Never throws; a failed fetch just leaves the previous value (or
+ * null) in place.
+ */
+export function useSharedStats(): SharedStats | null {
+  const [shared, setShared] = useState<SharedStats | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      const s = await fetchSharedStats();
+      if (!cancelled && s) setShared(s);
+    };
+    void load();
+    const id = setInterval(() => void load(), 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, []);
+  return shared;
 }
 
 // --- Per-window tracking ------------------------------------------------
@@ -253,7 +185,7 @@ function newEntry(windowId: number): TrackEntry {
  * things up to date:
  *   1. the outcome log — when a window rolls over, the window that
  *      just closed is recorded (only if this device saw its call go
- *      live and the closed candle is still in the data; ties are
+ *      live and the closed candle is in the data; ties are
  *      skipped, never guessed);
  *   2. the confirmed call per market — the DISPLAYED call, which only
  *      changes sides after the new direction shows up on 2 polls in
