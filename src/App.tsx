@@ -17,15 +17,22 @@ import {
 } from "lucide-react";
 import { fetchMarkets, type MarketData } from "./api";
 import { withYesHistory } from "./kalshi";
-import {
-  analyze,
-  type Analysis,
-  type Candle,
-  type KalshiSignal,
-} from "./analysis";
+import { analyze, type Analysis } from "./analysis";
 import { CandleChart } from "./CandleChart";
 import { Sparkline } from "./Sparkline";
 import { DonateButton, Welcome } from "./Welcome";
+import {
+  accuracyByConfidence,
+  holdLine,
+  kalshiSignal,
+  learningNote,
+  liveCandles,
+  scorecardLine,
+  useCallLearning,
+  type ConfirmedCall,
+  type LearningState,
+  type StrengthBucket,
+} from "./learning";
 import {
 fmtAgo,
 fmtCents,
@@ -43,6 +50,37 @@ const UP = "var(--up)";
 const DOWN = "var(--down)";
 const WARN = "var(--warn)";
 
+/**
+ * The 3 reasons that decided the call most. The trend engine lists
+ * 7–9 reasons; the Yes-price LEVEL note is information only — it
+ * never decides the call — so it is left out, and the rest are
+ * ranked: Kalshi's movement first, then whether the two clues
+ * agree, then the strongest signals from the price chart.
+ */
+function topReasons(a: Analysis): string[] {
+  const rank = (r: string): number => {
+    if (
+      /Kalshi's Yes price (rose|fell|has hardly moved)/.test(r) ||
+      /first price of this 15 minutes/.test(r) ||
+      /no live Kalshi price/.test(r)
+    )
+      return 0;
+    if (/Both clues agree|two clues disagree/.test(r)) return 1;
+    if (/trend line/.test(r)) return 2;
+    if (/in the last hour/.test(r)) return 3;
+    if (/push score is/.test(r)) return 4;
+    if (/push behind the trend/.test(r)) return 5;
+    if (/last 8 candles/.test(r)) return 6;
+    return 99;
+  };
+  return a.reasons
+    .map((r, i) => ({ r, rank: rank(r), i }))
+    .filter((x) => x.rank < 99)
+    .sort((x, y) => x.rank - y.rank || x.i - y.i)
+    .slice(0, 3)
+    .map((x) => x.r);
+}
+
 /** Ticks once per second so countdowns, ages and the live candle re-render. */
 function useNowSec(): number {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
@@ -54,48 +92,6 @@ function useNowSec(): number {
     return () => clearInterval(id);
   }, []);
   return now;
-}
-
-/**
- * Fold the latest traded price into the forming 15-minute candle so the
- * chart moves with the feed between Yahoo's own candle updates. If the
- * trade time has rolled into the next 15-minute window, start that candle.
- */
-function liveCandles(m: MarketData): Candle[] {
-  const cs: Candle[] = m.candles.map((c) => ({ ...c }));
-  if (m.price == null || m.marketTime == null || cs.length === 0) return cs;
-  const price = m.price;
-  const mt = m.marketTime;
-  const lastC = cs[cs.length - 1];
-  if (!lastC) return cs;
-  if (mt >= lastC.t && mt < lastC.t + 900) {
-    lastC.c = price;
-    lastC.h = Math.max(lastC.h, price);
-    lastC.l = Math.min(lastC.l, price);
-  } else if (mt >= lastC.t + 900) {
-    const t = Math.floor(mt / 900) * 900;
-    cs.push({
-      t,
-      o: lastC.c,
-      h: Math.max(lastC.c, price),
-      l: Math.min(lastC.c, price),
-      c: price,
-      v: null,
-    });
-  }
-  return cs;
-}
-
-/** Build the Kalshi signal the trend engine consumes from a market row. */
-function kalshiSignal(m: MarketData): KalshiSignal | null {
-  const k = m.kalshi;
-  if (!k) return null;
-  return {
-    yesPrice: k.yesPrice,
-    yesStart: k.yesStart,
-    yesChange: k.yesChange,
-    yesTrend: k.yesTrend,
-  };
 }
 
 function dirColor(d: Analysis["direction"]): string {
@@ -129,10 +125,20 @@ function CallBadge({
   a,
   big = false,
   callInSec = null,
+  dir = null,
 }: {
   a: Analysis;
   big?: boolean;
   callInSec?: number | null;
+  /**
+   * The confirmed (displayed) call direction, from on-device
+   * learning. Once a call is live, the badge shows this — it only
+   * changes after the new direction shows up on 2 polls in a row —
+   * instead of the raw direction, which can flip on one wobbly
+   * reading. Null before the call goes live, when the badge shows
+   * the ANALYZING countdown instead.
+   */
+  dir?: "up" | "down" | null;
 }) {
   if (a.ready && callInSec != null) {
     return (
@@ -157,21 +163,22 @@ function CallBadge({
   }
   const label = !a.ready
     ? "ANALYZING…"
-    : a.direction === "up"
+    : (dir ?? a.direction) === "up"
       ? "CALL: UP"
       : "CALL: DOWN";
+  const shownDir = dir ?? a.direction;
   return (
     <div
       className={`flex items-center gap-2 rounded-lg font-mono font-bold transition-colors duration-500 ${
         big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
       }`}
       style={{
-        color: dirColor(a.direction),
-        background: `color-mix(in srgb, ${dirColor(a.direction)} 14%, transparent)`,
-        border: `1px solid color-mix(in srgb, ${dirColor(a.direction)} 45%, transparent)`,
+        color: dirColor(shownDir),
+        background: `color-mix(in srgb, ${dirColor(shownDir)} 14%, transparent)`,
+        border: `1px solid color-mix(in srgb, ${dirColor(shownDir)} 45%, transparent)`,
       }}
     >
-      <DirIcon d={a.direction} size={big ? 26 : 18} />
+      <DirIcon d={shownDir} size={big ? 26 : 18} />
       <span>{label}</span>
       {a.ready && (
         <span className="ml-auto font-semibold opacity-90">
@@ -190,17 +197,30 @@ function CallBadge({
  * not as an alternative call. Renders nothing when the call looks
  * steady.
  */
-function FlipWarning({ a, nowSec }: { a: Analysis; nowSec: number }) {
+function FlipWarning({
+  a,
+  nowSec,
+  display = null,
+}: {
+  a: Analysis;
+  nowSec: number;
+  /**
+   * The confirmed (displayed) call, from on-device learning. The
+   * just-flipped warning only shows after a CONFIRMED flip — one
+   * that held for 2 polls in a row — and only for 5 minutes after
+   * it, so "just flipped" never goes stale.
+   */
+  display?: ConfirmedCall | null;
+}) {
   if (!a.ready) return null;
-  // The flip scan tracks the underlying trend, but the call can follow
-  // Kalshi to the same side the trend flipped FROM — "flipped from UP
-  // to UP" would be nonsense, so the just-flipped warning only shows
-  // when the call really did change sides.
+  const effDir = display?.direction ?? a.direction;
   if (
-    a.flipDetected &&
-    a.flipFrom != null &&
-    a.flipAt != null &&
-    a.flipFrom !== a.direction
+    display &&
+    display.flipFrom != null &&
+    display.flipAt != null &&
+    display.direction != null &&
+    display.flipFrom !== display.direction &&
+    nowSec - display.flipAt < 300
   ) {
     return (
       <p
@@ -210,15 +230,16 @@ function FlipWarning({ a, nowSec }: { a: Analysis; nowSec: number }) {
         <TriangleAlert size={15} className="mt-0.5 shrink-0" aria-hidden />
         <span>
           Careful — the call just flipped from{" "}
-          {a.flipFrom === "up" ? "UP" : "DOWN"} to{" "}
-          {a.direction === "up" ? "UP" : "DOWN"} {fmtAgo(a.flipAt, nowSec)}.
-          Let it settle before you trust it.
+          {display.flipFrom === "up" ? "UP" : "DOWN"} to{" "}
+          {display.direction === "up" ? "UP" : "DOWN"}{" "}
+          {fmtAgo(display.flipAt, nowSec)}. Let it settle before you
+          trust it.
         </span>
       </p>
     );
   }
   if (a.flipRisk >= 40) {
-    const opp = a.direction === "up" ? "DOWN" : "UP";
+    const opp = effDir === "up" ? "DOWN" : "UP";
     return (
       <p
         className="mt-2 flex items-start gap-1.5 text-sm font-medium"
@@ -242,16 +263,43 @@ function FlipWarning({ a, nowSec }: { a: Analysis; nowSec: number }) {
  * the countdown ticks without re-rendering the whole card — the card
  * around it only re-renders when fresh market data arrives.
  */
-function CallArea({ a, big = false }: { a: Analysis; big?: boolean }) {
+function CallArea({
+  a,
+  big = false,
+  display = null,
+  hold = null,
+}: {
+  a: Analysis;
+  big?: boolean;
+  /** The confirmed (displayed) call, from on-device learning. */
+  display?: ConfirmedCall | null;
+  /**
+   * The learned hold line for this market ("Calls like this one
+   * have held 8 times out of 10.") or the still-learning note.
+   * Null until the device has seen any finished windows.
+   */
+  hold?: string | null;
+}) {
   const nowSec = useNowSec();
   const waitSec = a.ready ? callWaitSec(nowSec) : null;
+  const live = waitSec == null;
   return (
     <>
-      <CallBadge a={a} big={big} callInSec={waitSec} />
+      <CallBadge
+        a={a}
+        big={big}
+        callInSec={waitSec}
+        dir={live ? (display?.direction ?? null) : null}
+      />
       {waitSec != null ? (
         <WaitingNote a={a} callInSec={waitSec} />
       ) : (
-        <FlipWarning a={a} nowSec={nowSec} />
+        <>
+          <FlipWarning a={a} nowSec={nowSec} display={display} />
+          {hold && (
+            <p className="mt-1.5 text-xs text-[var(--dim)]">{hold}</p>
+          )}
+        </>
       )}
     </>
   );
@@ -426,7 +474,19 @@ function MarketTile({
  * favors is filled, the other stays an outline. When a Kalshi contract
  * is live, KalshiPills renders Kalshi's own Yes price instead.
  */
-function PctPills({ a }: { a: Analysis }) {
+function PctPills({
+  a,
+  favor = null,
+}: {
+  a: Analysis;
+  /**
+   * The side the displayed call favors. Defaults to the raw call
+   * direction; pass the confirmed direction so the filled pill
+   * always matches the call on the card.
+   */
+  favor?: "up" | "down" | null;
+}) {
+  const fav = favor ?? a.direction;
   const upPct = a.ready
     ? Math.max(1, Math.min(99, Math.round(50 + a.score * 50)))
     : 50;
@@ -449,8 +509,8 @@ function PctPills({ a }: { a: Analysis }) {
   );
   return (
     <div className="flex gap-2">
-      {pill(upPct, a.ready && a.direction === "up", UP, "Chance this candle closes up:")}
-      {pill(downPct, a.ready && a.direction === "down", DOWN, "Chance this candle closes down:")}
+      {pill(upPct, a.ready && fav === "up", UP, "Chance this candle closes up:")}
+      {pill(downPct, a.ready && fav === "down", DOWN, "Chance this candle closes down:")}
     </div>
   );
 }
@@ -820,9 +880,15 @@ function CardFooter({ m }: { m: MarketData }) {
 const MarketCard = memo(function MarketCard({
   m,
   onSelect,
+  display = null,
+  hold = null,
 }: {
   m: MarketData;
   onSelect: (symbol: string) => void;
+  /** The confirmed (displayed) call, from on-device learning. */
+  display?: ConfirmedCall | null;
+  /** The learned hold line for this market, or the still-learning note. */
+  hold?: string | null;
 }) {
   const candles = useMemo(() => liveCandles(m), [m]);
   const a = useMemo(
@@ -896,7 +962,7 @@ const MarketCard = memo(function MarketCard({
               <KalshiPills k={m.kalshi} />
             ) : (
               <>
-                <PctPills a={a} />
+                <PctPills a={a} favor={display?.direction ?? null} />
                 <div className="mt-1 text-right font-mono text-[11px] text-[var(--dim)]">
                   Our best guess — no Kalshi price right now
                 </div>
@@ -905,7 +971,7 @@ const MarketCard = memo(function MarketCard({
           </div>
 
           <div className="mt-3">
-            <CallArea a={a} />
+            <CallArea a={a} display={display} hold={hold} />
           </div>
 
           <CardFooter m={m} />
@@ -992,9 +1058,18 @@ function SignalList({
 function MarketDetail({
   m,
   onBack,
+  display = null,
+  hold = null,
+  learning,
 }: {
   m: MarketData;
   onBack: () => void;
+  /** The confirmed (displayed) call, from on-device learning. */
+  display?: ConfirmedCall | null;
+  /** The learned hold line for this market, or the still-learning note. */
+  hold?: string | null;
+  /** The on-device outcome log, for the accuracy notes. */
+  learning: LearningState;
 }) {
   const nowSec = useNowSec();
   const candles = useMemo(() => liveCandles(m), [m]);
@@ -1008,6 +1083,7 @@ function MarketDetail({
     feedAge <= 180 ? (Math.floor(nowSec / 900) + 1) * 900 - nowSec : null;
   const dayUp = (m.dayChangePct ?? 0) >= 0;
   const lastCandle = candles[candles.length - 1];
+  const effDir = waitSec == null ? (display?.direction ?? a.direction) : a.direction;
   const target = lastCandle?.o ?? null;
   const move =
     m.price != null && target != null ? m.price - target : null;
@@ -1095,7 +1171,7 @@ function MarketDetail({
       )}
 
       <div className="mt-3">
-        <CallArea a={a} big />
+        <CallArea a={a} big display={display} hold={hold} />
       </div>
       <div className="mt-2">
         {m.kalshi?.yesPrice != null ? (
@@ -1108,7 +1184,7 @@ function MarketDetail({
           </>
         ) : (
           <>
-            <PctPills a={a} />
+            <PctPills a={a} favor={display?.direction ?? null} />
             <p className="mt-1 text-sm text-[var(--dim)]">
               Kalshi has no live price right now, so these odds are our
               best guess from the price chart. Green is the chance this
@@ -1147,7 +1223,7 @@ function MarketDetail({
       >
         <h3 className="flex items-center gap-2 text-base font-bold text-[var(--text)]">
           <Activity size={17} aria-hidden /> Why the call is{" "}
-          {a.ready ? (a.direction === "up" ? "UP" : "DOWN") : "coming"}
+          {a.ready ? (effDir === "up" ? "UP" : "DOWN") : "coming"}
         </h3>
         {a.ready && waitSec != null && (
           <p className="mt-2 text-sm text-[var(--dim)]">
@@ -1175,7 +1251,7 @@ function MarketDetail({
         )}
         {a.ready ? (
           <ul className="mt-2 list-disc space-y-1.5 pl-5 text-sm text-[var(--text)]">
-            {a.reasons.map((r, i) => (
+            {topReasons(a).map((r, i) => (
               <li key={i}>{r}</li>
             ))}
           </ul>
@@ -1279,6 +1355,35 @@ function MarketDetail({
         </p>
         <div className="mt-3">
           <SignalList signals={a.flipFactors} hitMeans="warn" />
+        </div>
+        <div className="mt-4 border-t border-[var(--border)] pt-3">
+          <h4 className="text-sm font-bold text-[var(--text)]">
+            What past calls on this device did
+          </h4>
+          {learning.outcomes.length === 0 ? (
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              No finished calls yet on this device — come back after a
+              few 15-minute windows close and the app will start keeping
+              score.
+            </p>
+          ) : (
+            (["Strong", "Medium", "Weak"] as StrengthBucket[]).map(
+              (b) => {
+                const s = accuracyByConfidence(learning, b);
+                if (s.total === 0) return null;
+                return (
+                  <p
+                    key={b}
+                    className="mt-1 text-sm text-[var(--dim)]"
+                  >
+                    {s.total >= 3
+                      ? `${b} calls have been right ${s.right} out of ${s.total} times.`
+                      : `${b} calls: not enough yet — ${s.total} finished so far.`}
+                  </p>
+                );
+              },
+            )
+          )}
         </div>
       </section>
 
@@ -1439,6 +1544,12 @@ export function App() {
   // Fresh contracts merged with their window history, so the CALL
   // sees the Yes price's movement over this 15 minutes.
   const markets = useMergedMarkets(rawMarkets);
+  // On-device learning: watches every poll, remembers each finished
+  // window's outcome in this browser, and confirms the displayed
+  // call — it only changes sides after the new direction shows up
+  // on 2 polls in a row.
+  const { learning, confirmed, clear } = useCallLearning(markets);
+  const scoreText = scorecardLine(learning);
   const visible =
     tab === "all" ? markets : markets.filter((x) => x.kind === tab);
   const selectedMarket = selected
@@ -1510,7 +1621,16 @@ export function App() {
         )}
 
         {selectedMarket ? (
-          <MarketDetail m={selectedMarket} onBack={handleBack} />
+          <MarketDetail
+            m={selectedMarket}
+            onBack={handleBack}
+            display={confirmed.get(selectedMarket.symbol) ?? null}
+            hold={
+              holdLine(learning, selectedMarket.symbol) ??
+              learningNote(learning, selectedMarket.symbol)
+            }
+            learning={learning}
+          />
         ) : query.isPending ? (
           <div className="py-16 text-center">
             <p className="font-mono text-sm text-[var(--dim)]">
@@ -1578,6 +1698,11 @@ export function App() {
                   key={m.symbol}
                   m={m}
                   onSelect={handleSelect}
+                  display={confirmed.get(m.symbol) ?? null}
+                  hold={
+                    holdLine(learning, m.symbol) ??
+                    learningNote(learning, m.symbol)
+                  }
                 />
               ))}
             </div>
@@ -1598,6 +1723,19 @@ export function App() {
             <p className="mt-3 text-center font-mono text-xs text-[var(--dim)]">
               Educational tool — not financial advice.
             </p>
+            {scoreText != null && (
+              <p className="mt-2 text-center font-mono text-xs text-[var(--dim)]">
+                {scoreText}{" "}
+                <button
+                  type="button"
+                  onClick={clear}
+                  aria-label="Clear learning data from this device"
+                  className="underline underline-offset-2"
+                >
+                  Clear learning data
+                </button>
+              </p>
+            )}
           </>
         )}
       </main>
