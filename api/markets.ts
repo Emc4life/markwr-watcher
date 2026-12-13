@@ -10,10 +10,11 @@ export default async function handler(
 ): Promise<void> {
   try {
     const data = await getMarkets();
-    // Fresh on every poll: the client refetches every 10 seconds and
-    // the server caches are ~9 seconds, so a CDN cache here would
-    // serve stale prices.
-    res.setHeader("Cache-Control", "no-store");
+    // Public market data, nothing per-user: let Vercel's CDN share
+    // one fetch across all visitors for 5 seconds (stale up to 10s
+    // more while revalidating) instead of every 10s poll hitting
+    // Yahoo/Kalshi per serverless instance.
+    res.setHeader("Cache-Control", "public, s-maxage=5, stale-while-revalidate=10");
     res.status(200).json(data);
   } catch (err) {
     res.status(502).json({

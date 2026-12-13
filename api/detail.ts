@@ -17,7 +17,7 @@ export default async function handler(
       res.status(404).json({ error: `Unknown market: ${symbol}` });
       return;
     }
-    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Cache-Control", "public, s-maxage=5, stale-while-revalidate=10");
     res.status(200).json(data);
   } catch (err) {
     res.status(502).json({

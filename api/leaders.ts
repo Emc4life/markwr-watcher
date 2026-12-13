@@ -11,7 +11,7 @@ export default async function handler(
 ): Promise<void> {
   try {
     const data = await getLeaders();
-    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Cache-Control", "public, s-maxage=5, stale-while-revalidate=10");
     res.status(200).json(data);
   } catch (err) {
     res.status(502).json({
