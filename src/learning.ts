@@ -56,6 +56,7 @@ export {
   kalshiSignal,
   learningNote,
   liveCandles,
+  scoreboardLine,
   scorecardLine,
   sharedAccuracy,
   sharedHoldLine,

@@ -76,3 +76,16 @@ Calls the real Yahoo and Kalshi APIs for all 17 markets and runs the call logic 
 This standalone site is a port of a private copy that still lives inside the Muse app. The private copy keeps working exactly as before; this repo is the public, shareable one.
 
 Calls are a reading of the charts, not financial advice.
+
+## Scoreboard (since 2026-12-13)
+
+At every window's 7-minute lock check, the recorder logs our model
+probability of UP and Kalshi's Yes price (the market's probability)
+at the same moment — locked or sat out — tagged with the model
+version (`level-v1-2026-12-13`). At the close it adds the outcome.
+Both numbers are Brier-scored over the same finished windows (lower
+is better; 0.25 is a coin flip), with per-market scores and model
+calibration deciles served by `/api/learning`. The app only counts
+as accurate if it beats the market's own number over hundreds of
+windows. Logging started fresh on 2026-12-13 — earlier outcomes did
+not store both probabilities, so they are not backfilled.

@@ -232,6 +232,10 @@ export interface SharedStats {
   satOut?: number;
   perMarketSatOut?: Record<string, number>;
   satOutRecent?: Record<string, Array<{ w: number; flipRisk: number }>>;
+  // Phase-1 scoreboard (additive; older payloads may not carry it):
+  // our probability vs Kalshi's price at the 7-minute check,
+  // Brier-scored over finished windows since 2026-12-13.
+  scoreboard?: ScoreboardSummary;
 }
 
 /** Fetch the shared aggregates; null when the store is unconfigured,
@@ -289,6 +293,149 @@ export function sharedAccuracy(
 ): BucketStats | null {
   if (!stats) return null;
   return stats.accuracy[bucket] ?? null;
+}
+
+// --- Scoreboard: our probability vs the market's, Brier-scored --------
+// Phase 1 of the 2026-12-13 review: at each window's 7-minute lock
+// check the recorder logs our model probability of UP and Kalshi's
+// Yes price (the market's probability) at the same moment, locked or
+// sat out, tagged with the model version; at the close it adds the
+// outcome. Both numbers are Brier-scored over the same windows
+// (mean squared error of the probability; lower is better, 0.25 is
+// a coin flip). We only count as accurate if we beat the market's
+// own number over hundreds of windows.
+
+export interface ScoreboardRow {
+  s: string; // market symbol
+  w: number; // window start, epoch seconds
+  modelProbUp: number; // our adjusted probability of UP at the check, percent 0..100
+  marketProbUp: number; // Kalshi Yes price at the check, percent 0..100
+  modelVersion: string;
+  decision: "locked" | "sat-out";
+  flipRisk: number; // flip risk at the check
+  out: CallDir; // actual outcome
+}
+
+export interface CalibrationBucket {
+  lo: number; // decile lower bound, percent (0,10,...,90)
+  hi: number; // decile upper bound, percent
+  n: number;
+  avgPredicted: number | null; // mean model probability in bucket, percent
+  actualFreq: number | null; // share that actually ended UP, percent
+}
+
+export interface ScoreboardSummary {
+  since: string; // ISO date scoreboard logging started
+  n: number; // finished windows scored
+  pending: number; // windows logged, awaiting close
+  modelBrier: number | null; // lower is better
+  marketBrier: number | null;
+  perMarket: Record<
+    string,
+    { n: number; modelBrier: number; marketBrier: number }
+  >;
+  calibration: CalibrationBucket[]; // model probability deciles
+  modelVersions: string[]; // versions present in scored rows
+}
+
+export const SCOREBOARD_SINCE = "2026-12-13";
+
+/** Brier score of percent probabilities against outcomes; null when empty. */
+export function brierScore(
+  rows: Array<{ probUp: number; out: CallDir }>,
+): number | null {
+  if (rows.length === 0) return null;
+  let sum = 0;
+  for (const r of rows) {
+    const p = Math.max(0, Math.min(100, r.probUp)) / 100;
+    const y = r.out === "up" ? 1 : 0;
+    sum += (p - y) * (p - y);
+  }
+  return sum / rows.length;
+}
+
+/** Model-probability deciles vs how often UP actually happened. */
+export function calibrationBuckets(
+  rows: ScoreboardRow[],
+): CalibrationBucket[] {
+  const buckets: CalibrationBucket[] = [];
+  for (let lo = 0; lo < 100; lo += 10) {
+    const inBucket = rows.filter((r) => {
+      const p = Math.max(0, Math.min(100, r.modelProbUp));
+      return lo === 90 ? p >= 90 : p >= lo && p < lo + 10;
+    });
+    buckets.push({
+      lo,
+      hi: lo + 10,
+      n: inBucket.length,
+      avgPredicted:
+        inBucket.length > 0
+          ? inBucket.reduce((a, r) => a + r.modelProbUp, 0) /
+            inBucket.length
+          : null,
+      actualFreq:
+        inBucket.length > 0
+          ? (inBucket.filter((r) => r.out === "up").length /
+              inBucket.length) *
+            100
+          : null,
+    });
+  }
+  return buckets;
+}
+
+export function scoreboardSummary(
+  rows: ScoreboardRow[],
+  pending: number,
+): ScoreboardSummary {
+  const perMarket: ScoreboardSummary["perMarket"] = {};
+  const byMarket = new Map<string, ScoreboardRow[]>();
+  for (const r of rows) {
+    const list = byMarket.get(r.s) ?? [];
+    list.push(r);
+    byMarket.set(r.s, list);
+  }
+  for (const [s, list] of byMarket) {
+    perMarket[s] = {
+      n: list.length,
+      modelBrier:
+        brierScore(list.map((r) => ({ probUp: r.modelProbUp, out: r.out }))) ??
+        0,
+      marketBrier:
+        brierScore(
+          list.map((r) => ({ probUp: r.marketProbUp, out: r.out })),
+        ) ?? 0,
+    };
+  }
+  return {
+    since: SCOREBOARD_SINCE,
+    n: rows.length,
+    pending,
+    modelBrier: brierScore(
+      rows.map((r) => ({ probUp: r.modelProbUp, out: r.out })),
+    ),
+    marketBrier: brierScore(
+      rows.map((r) => ({ probUp: r.marketProbUp, out: r.out })),
+    ),
+    perMarket,
+    calibration: calibrationBuckets(rows),
+    modelVersions: [...new Set(rows.map((r) => r.modelVersion))].sort(),
+  };
+}
+
+/** Plain-words scoreboard line for the footer. Honest about sample
+ *  size: Brier scores over a handful of windows are noise, and the
+ *  line says so until hundreds have finished. */
+export function scoreboardLine(stats: SharedStats | null): string {
+  const sb = stats?.scoreboard;
+  if (!sb || sb.n === 0) {
+    const pending = sb?.pending ?? 0;
+    return `Scoreboard since Dec 13, 2026: we now log our probability and Kalshi's price at every window's 7-minute check and score both against the result (Brier score — lower is better). Not enough finished windows yet${pending > 0 ? ` (${pending} in progress)` : ""} — check back after a few hundred.`;
+  }
+  const base = `Scoreboard since Dec 13, 2026: our probability vs Kalshi's price, Brier score (lower is better) — us ${(sb.modelBrier ?? 0).toFixed(3)}, market ${(sb.marketBrier ?? 0).toFixed(3)}, over ${sb.n} finished window${sb.n === 1 ? "" : "s"}.`;
+  return sb.n < 100
+    ? `${base} Still early — this only means something after a few hundred windows.`
+    : base;
 }
 
 // Re-exported types so the recorder can work with the same shapes

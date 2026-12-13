@@ -61,6 +61,7 @@ import {
   kalshiSignal,
   learningNote,
   liveCandles,
+  scoreboardLine,
   scorecardLine,
   sharedAccuracy,
   sharedHoldLine,
@@ -2400,6 +2401,9 @@ export function App() {
             </p>
             <p className="mt-3 text-center font-mono text-xs text-[var(--dim)]">
               Educational tool — not financial advice.
+            </p>
+            <p className="mt-2 text-center font-mono text-xs text-[var(--dim)]">
+              {scoreboardLine(shared)}
             </p>
             {scoreText != null && (
               <p className="mt-2 text-center font-mono text-xs text-[var(--dim)]">

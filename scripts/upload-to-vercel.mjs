@@ -42,6 +42,7 @@ function listFiles() {
       p !== "scripts/test-lock.ts" &&
       p !== "scripts/test-yes-start.ts" &&
       p !== "scripts/test-level.ts" &&
+      p !== "scripts/test-scoreboard.ts" &&
       p !== "scripts/upload-to-vercel.mjs" &&
       !p.endsWith(".png"), // icons are generated at build time
   );

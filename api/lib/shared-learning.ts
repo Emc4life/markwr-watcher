@@ -41,7 +41,11 @@
 // direction.
 
 import { get, put } from "@vercel/blob";
-import { analyze, type KalshiSignal } from "../../src/analysis.js";
+import {
+  analyze,
+  MODEL_VERSION,
+  type KalshiSignal,
+} from "../../src/analysis.js";
 import {
   decideLock,
   flipBucket,
@@ -49,8 +53,10 @@ import {
   isCallLive,
   kalshiSignal,
   liveCandles,
+  scoreboardSummary,
   type CallDir,
   type FlipBucket,
+  type ScoreboardRow,
   type SharedStats,
   type StrengthBucket,
   type WindowOutcome,
@@ -69,6 +75,7 @@ import {
 
 export const STATE_PATHNAME = "learning-state.json";
 const MAX_OUTCOMES = 500;
+const MAX_SCOREBOARD_ROWS = 2000;
 
 export interface Snapshot {
   ticker: string | null; // the window's Kalshi contract ticker (for finalize); null when no contract existed
@@ -88,6 +95,18 @@ export interface SatOutRecord {
   flipRisk: number;
 }
 
+/** A scoreboard prediction logged at the 7-minute check, awaiting
+ *  the window's close to learn the outcome. */
+export interface ScoreboardPending {
+  s: string;
+  w: number;
+  modelProbUp: number; // percent
+  marketProbUp: number; // percent (Yes price at the check)
+  modelVersion: string;
+  decision: "locked" | "sat-out";
+  flipRisk: number;
+}
+
 export interface SharedLearningState {
   snapshots: Record<string, Snapshot>;
   outcomes: WindowOutcome[];
@@ -98,6 +117,10 @@ export interface SharedLearningState {
   satOutCount?: number;
   satOutByMarket?: Record<string, number>;
   satOutRecent?: SatOutRecord[];
+  // Phase-1 scoreboard: predictions awaiting close, and finished
+  // rows (capped at 2000, newest last) Brier-scored in aggregateStats.
+  scoreboardPending?: Record<string, ScoreboardPending>;
+  scoreboard?: ScoreboardRow[];
   updatedAt: string | null;
 }
 
@@ -109,6 +132,8 @@ export function emptyState(): SharedLearningState {
     satOutCount: 0,
     satOutByMarket: {},
     satOutRecent: [],
+    scoreboardPending: {},
+    scoreboard: [],
     updatedAt: null,
   };
 }
@@ -169,6 +194,32 @@ export async function loadState(): Promise<SharedLearningState | null> {
               typeof o === "object" &&
               typeof o.s === "string" &&
               typeof o.w === "number",
+          )
+        : [],
+      scoreboardPending:
+        p.scoreboardPending && typeof p.scoreboardPending === "object"
+          ? Object.fromEntries(
+              Object.entries(p.scoreboardPending).filter(
+                ([, v]) =>
+                  v != null &&
+                  typeof v === "object" &&
+                  typeof v.s === "string" &&
+                  typeof v.w === "number" &&
+                  typeof v.modelProbUp === "number" &&
+                  typeof v.marketProbUp === "number",
+              ),
+            )
+          : {},
+      scoreboard: Array.isArray(p.scoreboard)
+        ? p.scoreboard.filter(
+            (r) =>
+              r != null &&
+              typeof r === "object" &&
+              typeof r.s === "string" &&
+              typeof r.w === "number" &&
+              typeof r.modelProbUp === "number" &&
+              typeof r.marketProbUp === "number" &&
+              (r.out === "up" || r.out === "down"),
           )
         : [],
       outcomes: outcomes.filter(
@@ -284,6 +335,10 @@ export function aggregateStats(
     satOut: state.satOutCount ?? 0,
     perMarketSatOut: state.satOutByMarket ?? {},
     satOutRecent,
+    scoreboard: scoreboardSummary(
+      state.scoreboard ?? [],
+      Object.keys(state.scoreboardPending ?? {}).length,
+    ),
   };
 }
 
@@ -298,6 +353,7 @@ export interface TickResult {
   changed: boolean;
   snapshots: number; // snapshots taken this run
   finalized: number; // outcomes recorded this run
+  scoreboardFinalized: number; // scoreboard rows completed this run
   notes: TickNote[];
 }
 
@@ -497,7 +553,33 @@ async function snapshotHardCall(
     return false;
   }
   const dir = a.direction as CallDir;
-  if (decideLock(HARD_CALL_ELAPSED_SEC, a.flipRisk) === "sat-out") {
+  const decision =
+    decideLock(HARD_CALL_ELAPSED_SEC, a.flipRisk) === "sat-out"
+      ? "sat-out"
+      : "locked";
+  // Scoreboard: log our probability and the market's at the check,
+  // locked or sat out, so both can be Brier-scored at the close.
+  // Only when a live Kalshi price exists — without one there is no
+  // market number to score against, and inventing one would lie.
+  if (a.marketProbUp != null) {
+    state.scoreboardPending = state.scoreboardPending ?? {};
+    const key = snapshotKey(m.symbol, w);
+    if (
+      !state.scoreboardPending[key] &&
+      !(state.scoreboard ?? []).some((r) => r.s === m.symbol && r.w === w)
+    ) {
+      state.scoreboardPending[key] = {
+        s: m.symbol,
+        w,
+        modelProbUp: Math.round(a.adjustedProbUp * 100) / 100,
+        marketProbUp: Math.round(a.marketProbUp * 100) / 100,
+        modelVersion: MODEL_VERSION,
+        decision,
+        flipRisk: a.flipRisk,
+      };
+    }
+  }
+  if (decision === "sat-out") {
     state.satOutDecisions = state.satOutDecisions ?? {};
     state.satOutDecisions[snapshotKey(m.symbol, w)] = {
       flipRisk: a.flipRisk,
@@ -534,6 +616,70 @@ async function snapshotHardCall(
   return true;
 }
 
+
+/**
+ * Completes scoreboard predictions for one market whose windows
+ * have closed: outcome is the closed candle's close vs its open
+ * (same definition as learning outcomes). A tie or a candle that
+ * has aged out of the feed drops the prediction without a row —
+ * never guessed. Pure given the candle list, so it is unit-tested.
+ * Returns how many rows were completed.
+ */
+export function finalizeScoreboardPending(
+  state: SharedLearningState,
+  symbol: string,
+  candles: Array<{ t: number; o: number; c: number }>,
+  nowSec: number,
+  notes: TickNote[],
+): number {
+  const pending = state.scoreboardPending ?? {};
+  let done = 0;
+  for (const key of Object.keys(pending)) {
+    if (!key.startsWith(`${symbol}:`)) continue;
+    const entry = pending[key];
+    if (!entry || entry.w + 900 > nowSec) continue;
+    const closed = candles.find((c) => c.t === entry.w);
+    if (!closed) {
+      // Feed may lag a little; only give up once the window is an
+      // hour past close and the candle still is not there.
+      if (entry.w + 900 + 3600 < nowSec) {
+        delete pending[key];
+        notes.push({
+          symbol,
+          note: `scoreboard window ${entry.w} dropped (no closed candle)`,
+        });
+      }
+      continue;
+    }
+    delete pending[key];
+    if (closed.c === closed.o) {
+      notes.push({
+        symbol,
+        note: `scoreboard window ${entry.w} dropped (exact tie)`,
+      });
+      continue;
+    }
+    const row: ScoreboardRow = {
+      ...entry,
+      out: closed.c > closed.o ? "up" : "down",
+    };
+    if (
+      !(state.scoreboard ?? []).some((r) => r.s === row.s && r.w === row.w)
+    ) {
+      state.scoreboard = [...(state.scoreboard ?? []), row].slice(
+        -MAX_SCOREBOARD_ROWS,
+      );
+      done += 1;
+      notes.push({
+        symbol,
+        note: `scoreboard window ${entry.w}: us ${row.modelProbUp}% vs market ${row.marketProbUp}% Up, actual ${row.out} (${row.decision})`,
+      });
+    }
+  }
+  state.scoreboardPending = pending;
+  return done;
+}
+
 /**
  * One recorder pass over fresh market data. For each market it
  * decides the lock of every recent window whose 7-minute mark has
@@ -551,6 +697,7 @@ export async function recordTick(
   const notes: TickNote[] = [];
   let snapshotsTaken = 0;
   let finalized = 0;
+  let scoreboardFinalized = 0;
   let changed = false;
 
   for (const m of markets) {
@@ -727,6 +874,18 @@ export async function recordTick(
           note: `window ${w} finalized: ${snap.dir}→${finalDir}, actual ${out}`,
         });
       }
+      // 4) Complete scoreboard predictions whose window closed
+      //    (locked and sat-out alike).
+      const notesBefore = notes.length;
+      const sbDone = finalizeScoreboardPending(
+        state,
+        m.symbol,
+        candles,
+        nowSec,
+        notes,
+      );
+      if (sbDone > 0) scoreboardFinalized += sbDone;
+      if (sbDone > 0 || notes.length > notesBefore) changed = true;
     } catch (err) {
       notes.push({
         symbol: m.symbol,
@@ -750,6 +909,12 @@ export async function recordTick(
 
   return {
     state,
-    result: { changed, snapshots: snapshotsTaken, finalized, notes },
+    result: {
+      changed,
+      snapshots: snapshotsTaken,
+      finalized,
+      scoreboardFinalized,
+      notes,
+    },
   };
 }

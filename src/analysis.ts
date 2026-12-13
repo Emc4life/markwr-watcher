@@ -38,6 +38,10 @@ export interface Candle {
 
 export type Direction = "up" | "down" | "flat";
 
+/** Tag recorded with every scoreboard prediction, so stats from one
+ *  model never mix silently with the next. Bump on any model change. */
+export const MODEL_VERSION = "level-v1-2026-12-13";
+
 /** The live Kalshi signal the server returns for a market, if any. */
 export interface KalshiSignal {
   yesPrice: number | null; // cents, 0–100
