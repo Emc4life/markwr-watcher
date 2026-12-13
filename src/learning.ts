@@ -356,7 +356,9 @@ export function useCallLearning(markets: MarketData[]): {
       // update a locked call; a stale/paused feed decides nothing.
       if (!fresh || windowId !== wallWindow) continue;
       if (elapsed < HARD_CALL_ELAPSED_SEC) continue;
-      const a = analyze(candles, kalshiSignal(m));
+      const a = analyze(candles, kalshiSignal(m), {
+        secondsRemaining: 900 - elapsed,
+      });
       if (!a.ready || (a.direction !== "up" && a.direction !== "down")) {
         continue;
       }

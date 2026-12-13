@@ -11,7 +11,7 @@ Live 15-minute candlestick charts and up/down calls for crypto and commodity mar
 ## How the call works
 
 - Each card shows a **probability lean** from the start of the window — like `68% chance this ends UP`. Seven minutes in comes the lock check: if flip risk is under 40, the card shows **one plain locked call: UP or DOWN** with a confidence number for the rest of the window; if flip risk is 40 or higher, there is **no call that window at all** — just the lean, because the call would be too likely to flip.
-- The lean and the call are based on the **Kalshi Yes price's movement** over the current 15 minutes — a rising Yes price points UP, a falling one points DOWN — blended with the price chart's own trend (trend lines, push score, momentum, and the last 5 closed candles). The Yes price *level* (above or below 50¢) is shown as information only and never decides the call. The movement is measured from the Yes price at the window start, read server-side from the contract's 1-minute candlesticks, so it stays correct even if the page is opened or reloaded mid-window.
+- The lean and the call start from the **Kalshi Yes price level** — the price is the market's probability (80¢ = Kalshi says 80% Up) — adjusted by a capped trend edge from the price chart (trend lines, push score, momentum, last 5 closed candles; composite score × 10, max ±10 points, adjusted probability clamped to 2–98%). Cards show both numbers: `Kalshi market says 80% Up · our chart read 74% Up`. The Yes price's movement this window (from the true window-start price, read server-side from the contract's 1-minute candlesticks) is shown as information only. With no live Kalshi price, the read falls back to the trend alone and says so. (Switched to the level model Dec 13, 2026; earlier calls followed Yes movement, so the track record mixes both during the transition.) Flip risk comes from the adjusted probability's distance from 50%, time remaining, recent Yes movement magnitude, and trend-exhaustion warning signs.
 - **The lock check comes 7 minutes into the window.** Before that, the card shows the probability lean with a countdown to the check. A sat-out window never locks later.
 - **Flip warning**: whenever flip risk is 40 or higher — during the lean, after a lock, or in a sat-out window — the card and detail view say so in plain words (`the lean could flip to DOWN soon`). Past Cycles shows when a locked call flipped (reconstructed minute by minute, precise to about a minute) and marks sat-out windows. Hold/accuracy rates describe locked windows only, and the stats count sat-out windows separately. In a downtrend, the detail view also scores whether a bounce back up is setting up.
 - Data refreshes every 10 seconds; the candle-close countdown ticks every second.
@@ -65,7 +65,7 @@ Calls the real Yahoo and Kalshi APIs for all 17 markets and runs the call logic 
 
 ## Project layout
 
-- `src/` — the React app (cards, detail view, trend engine in `analysis.ts`, Kalshi window-movement merge in `kalshi.ts`)
+- `src/` — the React app (cards, detail view, trend engine in `analysis.ts`, Kalshi Yes-history merge in `kalshi.ts`)
 - `api/markets.ts` + `api/lib/markets.ts` — the serverless data endpoint (Yahoo + Kalshi fetching, in-memory caches)
 - `src/LeadersView.tsx` + `src/leaders-model.ts` + `api/leaders.ts` — the Crypto Leader race view, its Monte Carlo probability model, and its data endpoint
 - `public/` — PWA manifest and app icons (the PNG icons are generated from `scripts/icons.base64.json` at build time so the repo stays text-only)

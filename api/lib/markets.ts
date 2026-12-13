@@ -395,11 +395,10 @@ async function fetchKalshi(
     yesAsk: yesAsk != null ? yesAsk * 100 : null,
     openTime: chosen.open,
     closeTime: chosen.close,
-    // Direction IS the Yes movement over the window (never the
-    // level); null when the movement is flat or not yet known. The
-    // browser recomputes it from yesStart on every poll.
+    // Direction is the market's side from the Yes LEVEL (the price
+    // is the market's probability of UP): >= 50¢ UP, below DOWN.
     direction:
-      yesTrend === "up" ? "up" : yesTrend === "down" ? "down" : null,
+      yesPrice == null ? null : yesPrice >= 50 ? "up" : "down",
     volume: kNum(r.volume_fp),
     stale: false,
     yesStart,

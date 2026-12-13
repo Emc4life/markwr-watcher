@@ -1,31 +1,31 @@
 // Trend engine for 15-minute candles, combined with the live Kalshi
 // 15-minute contract.
 //
-// The underlying side is deterministic technical analysis over the candle
-// series the server returns: EMA trend, MACD, RSI, momentum, the last
-// 5 closed candles' up/down push and candle structure combine into
-// one score in [-1, 1]. The Kalshi side comes
-// ONLY from the Yes price's movement over the current 15-minute window
-// (live Yes minus the Yes price at the window start, from the
-// contract's candlesticks): a rising Yes price points Kalshi UP and a falling one
-// points Kalshi DOWN, whatever the Yes level is. The Yes price LEVEL
-// (above / below 50¢) is shown as information only and never decides
-// the Kalshi side or the call. With no real Yes movement yet, Kalshi
-// gives no direction and the call rests on the underlying trend alone.
-// The CALL combines both: when Kalshi and the
-// underlying trend agree, confidence is boosted; when they disagree,
-// the CALL follows Kalshi and the disagreement is reported on the
-// Analysis (kalshiAgrees / callFollowsKalshi / underlyingDirection vs
-// kalshiDirection) so the card and detail view can show both sides.
-// The same direction also drives the probability lean shown for the
-// first 7 minutes of the window (leanPct, mapped from confidence);
-// at 7 minutes in the call locks only if flip risk is under 40 —
-// otherwise there is no call that window at all.
-// A scan back over recent candles detects when the underlying call last
-// flipped, and exhaustion signals estimate how likely the current trend
-// is to flip next. The downtrend "bounce" panel scores the classic
-// reversal signals that say a falling market is setting up to turn
-// back up.
+// LEVEL MODEL (switched 2026-12-13, Elisabeth's decision after an
+// external review): the Kalshi Yes price IS the market's probability
+// that the window ends UP — 80¢ means the market says 80% Up. Our
+// adjusted probability starts from that level and adds a capped
+// trend edge from the candle score (EMA trend, MACD, RSI, momentum,
+// last 5 closed candles; composite in [-1, 1]):
+//
+//   marketProbUp   = Yes price in cents (0..100)
+//   trendEdgePts   = clamp(trendScore, -1, 1) * 10   (max ±10 points)
+//   adjustedProbUp = clamp(marketProbUp + trendEdgePts, 2, 98)
+//
+// Direction/lean side = adjustedProbUp >= 50 ? UP : DOWN; lean % =
+// adjusted probability of that side. Cards show both numbers
+// ("Kalshi market says 80% Up · our chart read 74% Up"). The Yes
+// price's movement this window (start -> now) is still shown as
+// information but no longer decides direction. With no live Kalshi
+// price, the read falls back to the trend alone and is labeled so.
+//
+// Confidence buckets derive from the adjusted probability's
+// distance from 50 plus market/trend agreement (see below); the
+// displayed confidence is the lean probability itself. Flip risk
+// (0..100, warning at >= 40, lock check at 7 minutes in) is driven
+// by that same distance, the time remaining, recent Yes movement
+// magnitude, and the trend-exhaustion warning signs. A contract at
+// 80¢ late in the window has low flip risk; 51¢ early has high.
 
 export interface Candle {
   t: number;
@@ -54,23 +54,26 @@ export interface SignalCheck {
 
 export interface Analysis {
   ready: boolean;
-  direction: Direction; // the final CALL direction (follows Kalshi on disagreement); also the probability lean's side
-  confidence: number; // 0..100, for the final call
-  leanPct: number; // 51..92 — chance the lean side ends the window, mapped from confidence
+  direction: Direction; // the final CALL direction (adjusted probability's side); also the lean's side
+  confidence: number; // 0..100 — adjusted probability of the call side (trend-only fallback: trend confidence)
+  leanPct: number; // 50..98 — adjusted probability of the lean side
+  marketProbUp: number | null; // Kalshi Yes price = market's % chance of UP; null with no live Kalshi price
+  trendEdgePts: number; // trend edge added to the market probability, points, capped at ±10
+  adjustedProbUp: number; // our chart read: % chance of UP (market + edge, or trend-only)
   strengthLabel: string;
   score: number; // -1..1, the final call's score
   // The two sides behind the call, shown separately in the UI.
   underlyingDirection: Direction; // 15-minute candle trend only
   underlyingScore: number; // -1..1
   underlyingConfidence: number; // 0..100
-  kalshiDirection: Direction | null; // Kalshi side from Yes movement only; null when the Yes price has not moved this window (or no live contract price)
+  kalshiDirection: Direction | null; // Kalshi market's side from the Yes LEVEL (>=50¢ UP); null with no live contract price
   kalshiScore: number | null; // -1..1
   kalshiYesPrice: number | null; // cents
   kalshiYesStart: number | null; // cents
   kalshiYesChange: number | null; // cents over this window
   kalshiYesTrend: "up" | "down" | "flat" | null;
   kalshiAgrees: boolean | null; // null when there is no Kalshi signal
-  callFollowsKalshi: boolean; // true when the sides disagreed and the call took Kalshi's side
+  callFollowsKalshi: boolean; // true when trend disagreed with the market and the edge did not overturn the market side
   reasons: string[];
   emaFast: number | null;
   emaSlow: number | null;
@@ -201,15 +204,24 @@ function pct(x: number): string {
   return `${s}${x.toFixed(2)}%`;
 }
 
+export interface AnalyzeOptions {
+  /** Seconds left in the 15-minute window (flip risk input). */
+  secondsRemaining?: number | null;
+}
+
 export function analyze(
   candles: Candle[],
   kalshi?: KalshiSignal | null,
+  opts?: AnalyzeOptions,
 ): Analysis {
   const empty: Analysis = {
     ready: false,
     direction: "flat",
     confidence: 0,
     leanPct: 50,
+    marketProbUp: kalshi?.yesPrice ?? null,
+    trendEdgePts: 0,
+    adjustedProbUp: 50,
     strengthLabel: "Not enough data",
     score: 0,
     underlyingDirection: "flat",
@@ -255,7 +267,7 @@ export function analyze(
         100
       : null;
 
-  // --- The call: underlying trend + live Kalshi Yes movement ------------------
+  // --- The call: Kalshi Yes LEVEL (market probability) + trend edge --------
   const underlyingDirection: Direction = now.direction;
   const underlyingScore = now.score;
   const underlyingConfidence = Math.min(
@@ -263,85 +275,74 @@ export function analyze(
     Math.round(Math.abs(now.score) * 100),
   );
 
-  // Kalshi score: the Yes price's MOVEMENT over this window only (a
-  // 20¢ move = full strength). The Yes level never enters the score:
-  // a Yes rising 37¢ → 41¢ points UP even though it is still below
-  // 50¢, and a Yes falling 48¢ → 46¢ points DOWN. When the Yes price
-  // has not really moved yet (flat trend, or no window-start price
-  // sampled), Kalshi gives no direction at all — the level is NOT
-  // used as a fallback — and the call rests on the underlying trend.
   const clampK = (x: number) => Math.max(-1, Math.min(1, x));
+  const trendEdgePts = clampK(underlyingScore) * 10;
+  const marketProbUp =
+    kalshi && kalshi.yesPrice != null
+      ? Math.max(0, Math.min(100, kalshi.yesPrice))
+      : null;
   let kalshiScore: number | null = null;
   let kalshiDirection: Direction | null = null;
-  if (kalshi && kalshi.yesPrice != null && kalshi.yesChange != null) {
-    const move = kalshi.yesChange;
-    const trend =
-      kalshi.yesTrend ??
-      (Math.abs(move) >= 1 ? (move > 0 ? "up" : "down") : "flat");
-    if (trend === "up" || trend === "down") {
-      kalshiDirection = trend;
-      kalshiScore = clampK(move / 20);
-      // Keep the score's sign on the movement's side even for a move
-      // the server calls rising/falling right at its ±1¢ threshold.
-      if (trend === "up") kalshiScore = Math.max(kalshiScore, 0.05);
-      else kalshiScore = Math.min(kalshiScore, -0.05);
-    }
+  if (marketProbUp != null) {
+    kalshiDirection = marketProbUp >= 50 ? "up" : "down";
+    kalshiScore = (marketProbUp - 50) / 50;
   }
   const kalshiAgrees =
     kalshiDirection != null
       ? kalshiDirection === underlyingDirection
       : null;
 
-  let direction: Direction = underlyingDirection;
-  let score = underlyingScore;
-  let confidence = underlyingConfidence;
+  let direction: Direction;
+  let score: number;
+  let confidence: number;
+  let leanPct: number;
+  let adjustedProbUp: number;
   let callFollowsKalshi = false;
-  if (kalshiDirection != null && kalshiScore != null) {
-    if (kalshiAgrees) {
-      // Agreement boosts confidence above what either side earns alone.
-      direction = underlyingDirection;
-      score = underlyingScore * 0.5 + kalshiScore * 0.5;
-      confidence = Math.min(
-        97,
-        Math.round(
-          (Math.abs(underlyingScore) * 0.5 +
-            Math.abs(kalshiScore) * 0.5) *
-            100,
-        ) + 12,
-      );
-    } else {
-      // Disagreement: the CALL follows Kalshi, with no agreement boost.
-      direction = kalshiDirection;
-      score = kalshiScore;
-      confidence = Math.max(
-        8,
-        Math.min(88, Math.round(Math.abs(kalshiScore) * 100)),
-      );
-      callFollowsKalshi = true;
-    }
+  let strengthLabel: string;
+  if (marketProbUp != null) {
+    adjustedProbUp = Math.max(
+      2,
+      Math.min(98, marketProbUp + trendEdgePts),
+    );
+    direction = adjustedProbUp >= 50 ? "up" : "down";
+    score = (adjustedProbUp - 50) / 50;
+    leanPct = Math.round(
+      direction === "up" ? adjustedProbUp : 100 - adjustedProbUp,
+    );
+    confidence = leanPct;
+    callFollowsKalshi =
+      kalshiAgrees === false && direction === kalshiDirection;
+    // Buckets: distance from 50 (doubled) plus/minus 6 for
+    // market/trend agreement. Strong >= 60 (e.g. adjusted 80%
+    // agreeing, or 90% disagreeing), Medium >= 35 (adjusted ~70%
+    // agreeing), else Weak (near a coin flip).
+    const bucketScore =
+      Math.abs(adjustedProbUp - 50) * 2 +
+      (kalshiAgrees === true ? 6 : kalshiAgrees === false ? -6 : 0);
+    strengthLabel =
+      bucketScore >= 60 ? "Strong" : bucketScore >= 35 ? "Medium" : "Weak";
+  } else {
+    // No live Kalshi price: trend alone, as before, labeled honestly
+    // in the UI. Lean mapped from trend confidence (51..92).
+    direction = underlyingDirection;
+    score = underlyingScore;
+    confidence = underlyingConfidence;
+    leanPct = Math.max(
+      51,
+      Math.round(50 + 42 * Math.pow(confidence / 97, 2)),
+    );
+    adjustedProbUp = direction === "up" ? leanPct : 100 - leanPct;
+    strengthLabel =
+      confidence >= 65 ? "Strong" : confidence >= 40 ? "Medium" : "Weak";
   }
-  const strengthLabel =
-    confidence >= 65
-      ? "Strong"
-      : confidence >= 40
-        ? "Medium"
-        : "Weak";
-  // Probability lean for the first 7 minutes of the window: how
-  // likely the lean side (the same direction the call would
-  // take right now) is to end the window, mapped smoothly from
-  // confidence. The quadratic keeps Weak leans just above 50
-  // (51–57), Medium higher (57–68) and Strong highest (69–92);
-  // floor 51 so the named side always reads above a coin flip,
-  // cap 92. A lean indicator, not a calibrated forecast.
-  const leanPct = Math.max(
-    51,
-    Math.round(50 + 42 * Math.pow(confidence / 97, 2)),
-  );
 
   const reasons: string[] = [];
-  // The Kalshi Yes movement is a core reason for the call, listed first.
-  if (kalshi && kalshi.yesPrice != null) {
+  if (marketProbUp != null && kalshi?.yesPrice != null) {
     const yp = kalshi.yesPrice.toFixed(kalshi.yesPrice % 1 === 0 ? 0 : 1);
+    const edgeTxt = `${trendEdgePts >= 0 ? "+" : "−"}${Math.abs(trendEdgePts).toFixed(1)} points`;
+    reasons.push(
+      `Kalshi's Yes price is ${yp}¢, and that price is the market's probability: Kalshi says ${Math.round(marketProbUp)}% chance this ends UP. Our price-chart read adjusts it by ${edgeTxt} for the trend, to ${Math.round(adjustedProbUp)}% Up.`,
+    );
     if (
       kalshi.yesStart != null &&
       kalshi.yesChange != null &&
@@ -352,34 +353,23 @@ export function analyze(
       );
       const chg = `${kalshi.yesChange >= 0 ? "+" : "−"}${Math.abs(kalshi.yesChange).toFixed(Math.abs(kalshi.yesChange) % 1 === 0 ? 0 : 1)}¢`;
       reasons.push(
-        kalshi.yesTrend === "up"
-          ? `Kalshi's Yes price rose this 15 minutes, from ${ys}¢ to ${yp}¢ (${chg}). A rising Yes price points UP.`
-          : kalshi.yesTrend === "down"
-            ? `Kalshi's Yes price fell this 15 minutes, from ${ys}¢ to ${yp}¢ (${chg}). A falling Yes price points DOWN.`
-            : `Kalshi's Yes price has hardly moved this 15 minutes (${ys}¢ to ${yp}¢), so Kalshi is not pointing either way yet. The call uses the price chart below instead.`,
-      );
-    } else {
-      reasons.push(
-        `Kalshi's Yes price is ${yp}¢. It is the first price of this 15 minutes, so there is nothing to compare it with yet. The call uses the price chart until the Yes price starts to move.`,
+        `This 15 minutes the Yes price moved from ${ys}¢ to ${yp}¢ (${chg}). That move is shown for information — the call starts from where the price is now, not from which way it traveled.`,
       );
     }
-    reasons.push(
-      kalshi.yesPrice >= 50
-        ? `The Yes price is above 50¢, so right now more Kalshi buyers expect UP than DOWN. That alone does not make the call — only whether the Yes price is rising or falling does.`
-        : `The Yes price is below 50¢, so right now more Kalshi buyers expect DOWN than UP. That alone does not make the call — only whether the Yes price is rising or falling does.`,
-    );
     if (kalshiAgrees === true) {
       reasons.push(
-        `Both clues agree: Kalshi and the price chart both point ${direction === "up" ? "UP" : "DOWN"}. That makes this call stronger.`,
+        `Both clues agree: the Kalshi market and the price chart both point ${kalshiDirection === "up" ? "UP" : "DOWN"}. That makes this read stronger.`,
       );
     } else if (kalshiAgrees === false) {
       reasons.push(
-        `The two clues disagree: Kalshi points ${kalshiDirection === "up" ? "UP" : "DOWN"}, but the price chart points ${underlyingDirection === "up" ? "UP" : "DOWN"}. When that happens, the call follows Kalshi, because Kalshi is the market you trade.`,
+        callFollowsKalshi
+          ? `The two clues disagree: the Kalshi market points ${kalshiDirection === "up" ? "UP" : "DOWN"} (${Math.round(marketProbUp)}% Up), but the price chart points ${underlyingDirection === "up" ? "UP" : "DOWN"}. The chart's edge is capped at 10 points, so it narrows the market's lead without overturning it — the read stays ${direction === "up" ? "UP" : "DOWN"}.`
+          : `The two clues disagree: the Kalshi market points ${kalshiDirection === "up" ? "UP" : "DOWN"} (${Math.round(marketProbUp)}% Up), but the price chart points ${underlyingDirection === "up" ? "UP" : "DOWN"} strongly enough that our chart read crosses to ${direction === "up" ? "UP" : "DOWN"}.`,
       );
     }
   } else {
     reasons.push(
-      "There is no live Kalshi price for this 15 minutes, so the call uses the price chart only.",
+      "There is no live Kalshi price for this 15 minutes, so this read uses the price chart only — no market probability to start from.",
     );
   }
   if (now.emaFast > now.emaSlow)
@@ -512,12 +502,49 @@ export function analyze(
     },
   ];
   const weights = [25, 25, 15, 15, 20];
-  let flipRisk = flipFactors.reduce(
+  let trendRisk = flipFactors.reduce(
     (acc, f, i) => acc + (f.hit ? (weights[i] ?? 0) : 0),
     0,
   );
-  // A weak, near-zero score flips easily — floor the risk gauge for it.
-  if (Math.abs(now.score) < 0.12) flipRisk = Math.max(flipRisk, 55);
+  // A weak, near-zero trend score flips easily — floor it.
+  if (Math.abs(now.score) < 0.12) trendRisk = Math.max(trendRisk, 55);
+
+  // Flip risk, level model: how likely the adjusted probability is
+  // to cross 50 before the close. Driven by its distance from 50,
+  // time remaining, recent Yes movement magnitude, and the trend
+  // warning signs above:
+  //   scale = 4 + 3.2*sqrt(minutesLeft)
+  //         + min(8, |yesChange| * 0.2) + trendRisk * 0.06
+  //   flipRisk = clamp(round(100 * exp(-distance / scale)), 2, 98)
+  // e.g. 80% with 2 min left -> low (<20); 51% with 12 min left ->
+  // high (>=65); at the 7-minute lock check (8 min left) an
+  // adjusted ~70% locks (flipRisk <40), ~60% sits out (>=40).
+  // Trend-only fallback (no Kalshi price): the trend warning score.
+  let flipRisk: number;
+  if (marketProbUp != null) {
+    const distance = Math.abs(adjustedProbUp - 50);
+    const minutesLeft = Math.max(
+      0,
+      Math.min(15, (opts?.secondsRemaining ?? 480) / 60),
+    );
+    const moveMag = Math.min(8, Math.abs(kalshi?.yesChange ?? 0) * 0.2);
+    const scale =
+      4 + 3.2 * Math.sqrt(minutesLeft) + moveMag + trendRisk * 0.06;
+    flipRisk = Math.max(
+      2,
+      Math.min(98, Math.round(100 * Math.exp(-distance / scale))),
+    );
+    flipFactors.unshift({
+      label: "Close to a coin flip",
+      hit: distance < 12,
+      detail:
+        distance < 12
+          ? `Our chart read is ${Math.round(adjustedProbUp)}% Up — close to 50, so a small move can flip the side.`
+          : `Our chart read is ${Math.round(adjustedProbUp)}% Up — well away from 50, so flipping sides takes a big move.`,
+    });
+  } else {
+    flipRisk = trendRisk;
+  }
   const flipRiskLabel =
     flipRisk >= 65
       ? "High — a flip looks likely"
@@ -630,6 +657,9 @@ export function analyze(
     direction,
     confidence,
     leanPct,
+    marketProbUp,
+    trendEdgePts,
+    adjustedProbUp,
     strengthLabel,
     score,
     underlyingDirection,

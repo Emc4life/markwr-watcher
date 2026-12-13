@@ -84,7 +84,9 @@ const fb1 = withYesHistory(
 assert.equal(fb1.yesStart, 40);
 assert.equal(fb1.yesStartExact, false);
 assert.equal(fb1.yesTrend, "flat");
-assert.equal(fb1.direction, null);
+// Direction is the market side from the Yes LEVEL (40¢ = DOWN),
+// even when movement is flat (level model, 2026-12-13).
+assert.equal(fb1.direction, "down");
 const fb2 = withYesHistory(
   fb1,
   contract({ yesPrice: 35, yesStart: null }),
@@ -101,7 +103,7 @@ const flat = withYesHistory(
   W + 600,
 );
 assert.equal(flat.yesTrend, "flat");
-assert.equal(flat.direction, null);
+assert.equal(flat.direction, "up"); // 50.5¢ level = market leans UP
 
 // --- Shared window-start definition (recorder + live feed) ---
 const candles: KalshiCandle[] = [

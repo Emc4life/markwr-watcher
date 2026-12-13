@@ -2,8 +2,9 @@
 // from Kalshi's public 1-minute candlesticks.
 //
 // The recorder cannot rely on the browser, so it rebuilds the
-// movement from the market's own candlestick history: the Yes price
-// at the window start and the Yes price at the end of the range.
+// signal from the market's own candlestick history: the Yes price
+// at the window start and the Yes LEVEL at the end of the range
+// (the level is the market probability the call starts from).
 // The candlestick fetching and the window-start definition live in
 // api/lib/kalshi-candles.ts, shared with the live /api/markets feed
 // so the live screen and the record agree. Same meaning as the
@@ -19,7 +20,8 @@ import {
 import { WATCHLIST } from "./markets.js";
 
 /**
- * The Yes-price movement over [windowStart, endTs) for one market.
+ * The Kalshi signal over [windowStart, endTs): Yes level at endTs
+ * (market probability) plus window movement for information.
  * Returns null when the history is unavailable — the caller then
  * treats Kalshi as giving no direction, exactly as the client does
  * when the Yes price has not moved.
@@ -43,7 +45,8 @@ export async function fetchKalshiWindowSignal(
 }
 
 /**
- * The Yes-movement signal as of each minute mark of the window
+ * The Kalshi signal as of each minute mark of the window (Yes
+ * level at that mark)
  * (keys 1..15, minutes into the window), from ONE candlestick
  * fetch. Used to reconstruct when a locked call flipped. A minute
  * with no candlestick history up to it maps to null — the caller

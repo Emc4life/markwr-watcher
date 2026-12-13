@@ -311,7 +311,7 @@ function snapshotKey(symbol: string, windowStart: number): string {
  * from the locked direction, or null when no reconstructed minute
  * shows a flip. Each minute rebuilds the forming candle from
  * 1-minute bars truncated at that mark and the Kalshi Yes movement
- * truncated at that mark, then runs the same analyze() the site
+ * level at that mark, then runs the same analyze() the site
  * runs. Minutes whose history is missing are skipped, never
  * guessed — so the result is precise to about a minute and can be
  * late (or null) when data has gaps.
@@ -348,7 +348,8 @@ export async function reconstructFlipMinute(args: {
 
 /**
  * Pure core of reconstructFlipMinute (unit-testable): given the
- * window's 1-minute bars and per-minute Kalshi signals, the first
+ * window's 1-minute bars and per-minute Kalshi signals (Yes level
+ * at each minute mark), the first
  * minute mark after the lock whose reconstructed direction differs
  * from the locked direction. `signals` null + hasContract false =
  * trend-only window. Minutes with missing history are skipped.
@@ -377,7 +378,9 @@ export function flipMinuteFromHistory(args: {
       ? (signals?.get(minute) ?? null)
       : null;
     if (args.hasContract && !signal) continue;
-    const a = analyze([...prior.slice(-119), forming], signal);
+    const a = analyze([...prior.slice(-119), forming], signal, {
+      secondsRemaining: (15 - minute) * 60,
+    });
     if (
       a.ready &&
       (a.direction === "up" || a.direction === "down") &&
@@ -392,7 +395,8 @@ export function flipMinuteFromHistory(args: {
 /**
  * Decides one window's lock, reconstructed as of the 7-minute
  * mark: the forming candle rebuilt from Yahoo 1-minute bars up to
- * the mark, the Kalshi Yes movement truncated at the mark, then
+ * the mark, the Kalshi Yes level at the mark (from candlesticks
+ * truncated there), then
  * the same analyze() the site runs. Flip risk under 40 stores a
  * locked snapshot; 40 or higher records a sat-out window (counted,
  * no outcome, never a later lock). Returns true when a decision
@@ -482,7 +486,9 @@ async function snapshotHardCall(
     }
   }
 
-  const a = analyze([...prior.slice(-119), forming], signal);
+  const a = analyze([...prior.slice(-119), forming], signal, {
+    secondsRemaining: 900 - HARD_CALL_ELAPSED_SEC,
+  });
   if (!a.ready || (a.direction !== "up" && a.direction !== "down")) {
     notes.push({
       symbol: m.symbol,
@@ -603,7 +609,9 @@ export async function recordTick(
         // observation this run — never a trend-only guess. Without
         // a contract the call is trend-only by design.
         if (!snap.ticker || signal) {
-          const a = analyze(candles, signal ?? kalshiSignal(m));
+          const a = analyze(candles, signal ?? kalshiSignal(m), {
+            secondsRemaining: wallWindow + 900 - nowSec,
+          });
           if (
             a.ready &&
             (a.direction === "up" || a.direction === "down")
@@ -661,7 +669,7 @@ export async function recordTick(
           continue;
         }
         // Recompute the call at the close from complete data: the
-        // closed candle plus the window's full Kalshi movement.
+        // closed candle plus the Kalshi Yes level at the close.
         let finalDir: CallDir = snap.lastDir;
         const closeCandles = candles.filter((c) => c.t <= w);
         const closeSignal = await fetchKalshiWindowSignal(
@@ -670,7 +678,9 @@ export async function recordTick(
           w,
           w + 900,
         );
-        const aClose = analyze(closeCandles, closeSignal);
+        const aClose = analyze(closeCandles, closeSignal, {
+          secondsRemaining: 0,
+        });
         const recomputed =
           aClose.ready &&
           (aClose.direction === "up" || aClose.direction === "down");

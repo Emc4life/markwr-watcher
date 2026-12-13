@@ -27,7 +27,7 @@ export interface KalshiContract {
   yesAsk: number | null; // cents
   openTime: number | null; // epoch seconds
   closeTime: number | null; // epoch seconds
-  direction: "up" | "down" | null; // from Yes movement; null until it moves
+  direction: "up" | "down" | null; // market side from Yes level (>=50¢ UP)
   volume: number | null; // contracts traded this window
   stale: boolean;
   yesStart: number | null;

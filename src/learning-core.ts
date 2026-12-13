@@ -190,7 +190,7 @@ export function scorecardLine(state: LearningState): string | null {
   if (total === 0) return null;
   const flipped = total - held;
   const satOut = state.satOuts?.length ?? 0;
-  return `So far on this device: ${total} locked call${total === 1 ? "" : "s"} finished — ${held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}.`;
+  return `So far on this device: ${total} locked call${total === 1 ? "" : "s"} finished — ${held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}. Note: calls before Dec 13, 2026 followed the Yes price's movement; since then they start from the Yes price level (the market's probability), so the track record mixes both during the transition.`;
 }
 
 // --- Shared (server-side) stats --------------------------------------
@@ -279,7 +279,7 @@ export function sharedScorecardLine(stats: SharedStats | null): string | null {
   if (!stats || stats.total === 0) return null;
   const flipped = stats.total - stats.held;
   const satOut = stats.satOut ?? 0;
-  return `Shared learning: ${stats.total} locked call${stats.total === 1 ? "" : "s"} finished — ${stats.held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}.`;
+  return `Shared learning: ${stats.total} locked call${stats.total === 1 ? "" : "s"} finished — ${stats.held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}. Note: calls before Dec 13, 2026 followed the Yes price's movement; since then they start from the Yes price level (the market's probability), so the track record mixes both during the transition.`;
 }
 
 /** Shared accuracy for one confidence bucket — null when no shared stats. */

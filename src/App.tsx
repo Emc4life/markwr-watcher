@@ -91,17 +91,14 @@ const DOWN = "var(--down)";
 const WARN = "var(--warn)";
 
 /**
- * The 3 reasons that decided the call most. The trend engine lists
- * 7–9 reasons; the Yes-price LEVEL note is information only — it
- * never decides the call — so it is left out, and the rest are
- * ranked: Kalshi's movement first, then whether the two clues
- * agree, then the strongest signals from the price chart.
+ * The 3 reasons that decided the call most, ranked: the market
+ * probability + chart-read adjustment first, then whether the two
+ * clues agree, then the strongest signals from the price chart.
  */
 function topReasons(a: Analysis): string[] {
   const rank = (r: string): number => {
     if (
-      /Kalshi's Yes price (rose|fell|has hardly moved)/.test(r) ||
-      /first price of this 15 minutes/.test(r) ||
+      /market's probability/.test(r) ||
       /no live Kalshi price/.test(r)
     )
       return 0;
@@ -312,9 +309,9 @@ function PctPills({
  * The Kalshi odds pills: the live Yes price of the matching Kalshi
  * 15-minute contract as the up percentage, and 100 − Yes as the down
  * percentage — Kalshi's own numbers, not the model's. The side at or
- * above 50¢ is filled. These pills are the Yes LEVEL shown as odds —
- * information only; the CALL follows the Yes price's movement, never
- * this level.
+ * above 50¢ is filled. These pills are the Yes LEVEL shown as odds:
+ * the price is the market's probability, and the call starts from
+ * it (our chart read adjusts it by at most 10 points).
  */
 function KalshiPills({ k }: { k: KalshiData }) {
   if (k.yesPrice == null) return null;
@@ -478,8 +475,8 @@ function KalshiPanelBody({
     kMove == null || kMove === 0 ? null : kMove > 0 ? "up" : "down";
   const disagreePrice =
     k.direction != null && priceDir != null && k.direction !== priceDir;
-  // The call follows Kalshi when the two clues disagree, so the
-  // comparison that matters here is Kalshi vs the price chart.
+  // The call starts from Kalshi's market probability; the chart
+  // adjusts it by a capped edge.
   const disagreeCall = a.ready && a.kalshiAgrees === false;
   const yc = k.yesChange;
   const moved = yc != null && Math.abs(yc) >= 0.5;
@@ -505,15 +502,20 @@ function KalshiPanelBody({
               ? "When we started watching this 15 minutes, a Yes ticket cost"
               : "When this 15 minutes began, a Yes ticket cost"}{" "}
             {fmtCents(k.yesStart)}. It costs {fmtCents(k.yesPrice)} now —{" "}
-            {yc >= 0 ? "up" : "down"} {fmtCents(Math.abs(yc))}. A{" "}
-            {yc >= 0 ? "rising" : "falling"} Yes price points{" "}
-            {yc >= 0 ? "UP" : "DOWN"}.
+            {yc >= 0 ? "up" : "down"} {fmtCents(Math.abs(yc))} this
+            15 minutes. The price itself is the market's probability:
+            at {fmtCents(k.yesPrice)}, Kalshi says about{" "}
+            {k.yesPrice != null ? Math.round(k.yesPrice) : "—"}% chance
+            this ends UP. The move is shown for information; the call
+            starts from where the price is now.
           </p>
         ) : (
           <p className="mt-1 text-sm text-[var(--dim)]">
-            The Yes price has not moved yet this 15 minutes, so Kalshi is
-            not pointing either way. The call uses the price chart until
-            the Yes price starts to move.
+            The Yes price has not moved yet this 15 minutes. It still
+            says what the market thinks: at {fmtCents(k.yesPrice)},
+            Kalshi says about{" "}
+            {k.yesPrice != null ? Math.round(k.yesPrice) : "—"}% chance
+            this ends UP, and the call starts from that.
           </p>
         ))}
 
@@ -521,32 +523,29 @@ function KalshiPanelBody({
         <p className="mt-2 rounded-lg bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)]">
           One odd thing to know: the live price is{" "}
           {priceDir === "up" ? "above" : "below"} Kalshi's target right
-          now, but the Yes price is{" "}
-          {k.direction === "up" ? "rising" : "falling"} this 15 minutes.
-          The call follows the Yes price's movement, not which side of
-          the target the price is on at this second.
+          now, but the Kalshi market still leans{" "}
+          {k.direction === "up" ? "UP" : "DOWN"} (Yes{" "}
+          {fmtCents(k.yesPrice)}). Kalshi settles on its own averaged
+          price, so the market can disagree with this second's price.
         </p>
       )}
       {disagreeCall && (
         <p className="mt-2 rounded-lg bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)]">
-          Two clues disagree right now. Kalshi points{" "}
-          {a.kalshiDirection === "up" ? "UP" : "DOWN"} (Yes{" "}
-          {fmtCents(k.yesPrice)}
-          {moved && yc != null
-            ? `, ${yc >= 0 ? "up" : "down"} ${fmtCents(Math.abs(yc))} this 15 minutes`
-            : ""}
-          ), but the price chart on its own points{" "}
-          {a.underlyingDirection === "up" ? "UP" : "DOWN"}. When that
-          happens, the call follows Kalshi, because Kalshi is the market
-          you trade. The call stays{" "}
+          Two clues disagree right now. The Kalshi market says{" "}
+          {a.marketProbUp != null ? Math.round(a.marketProbUp) : "—"}%
+          Up, but the price chart on its own points{" "}
+          {a.underlyingDirection === "up" ? "UP" : "DOWN"}. Our chart
+          read adjusts the market by at most 10 points, landing at{" "}
+          {Math.round(a.adjustedProbUp)}% Up — so the read stays{" "}
           {a.direction === "up" ? "UP" : "DOWN"}.
         </p>
       )}
       {!disagreePrice && !disagreeCall && k.direction && (
         <p className="mt-2 text-sm text-[var(--dim)]">
-          Everything points the same way right now: Kalshi, the live
-          price and the call all say {k.direction === "up" ? "UP" : "DOWN"}.
-          That makes the call stronger.
+          Everything points the same way right now: the Kalshi market,
+          the live price and the call all say{" "}
+          {k.direction === "up" ? "UP" : "DOWN"}. That makes the call
+          stronger.
         </p>
       )}
 
@@ -695,7 +694,11 @@ const MarketCard = memo(function MarketCard({
 }) {
   const candles = useMemo(() => liveCandles(m), [m]);
   const a = useMemo(
-    () => analyze(candles, kalshiSignal(m)),
+    () =>
+      analyze(candles, kalshiSignal(m), {
+        secondsRemaining:
+          900 - (Math.floor(Date.now() / 1000) % 900),
+      }),
     [candles, m],
   );
 
@@ -892,7 +895,16 @@ function MarketDetail({
 }) {
   const nowSec = useNowSec();
   const candles = useMemo(() => liveCandles(m), [m]);
-  const a = useMemo(() => analyze(candles, kalshiSignal(m)), [candles, m]);
+  const a = useMemo(
+    () =>
+      analyze(candles, kalshiSignal(m), {
+        secondsRemaining: 900 - (nowSec % 900),
+      }),
+    // nowSec ticks every second; re-analyze on data refresh only —
+    // flip risk moves slowly enough between 10s polls.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [candles, m],
+  );
   const lockIn = lockCheckInSec(nowSec);
   const windowStart = Math.floor(nowSec / 900) * 900;
   const elapsed = nowSec - windowStart;
@@ -979,7 +991,7 @@ function MarketDetail({
   // --- Markers + crossings, reconstructed from real history ---------------
   // LEANING: the direction the lean pointed in the window's first
   // minute, recomputed from the prior closed candles, the first
-  // minute's forming candle, and Kalshi's Yes movement over that
+  // minute's forming candle, and Kalshi's Yes level at that
   // minute. LOCKED: the locked call as of the 7-minute lock check,
   // recomputed the same way the shared recorder decides it — shown
   // only when that reconstruction also locks (flip risk under 40)
@@ -1037,6 +1049,7 @@ function MarketDetail({
         const lean = analyze(
           [...prior.slice(-119), f.candle],
           signalAt(windowStart + 60),
+          { secondsRemaining: 840 },
         );
         if (lean.ready && lean.direction !== "flat") {
           marks.push({
@@ -1057,7 +1070,9 @@ function MarketDetail({
       const f = formingAt(7);
       if (f && f.count >= 3) {
         const sig = signalAt(windowStart + HARD_CALL_ELAPSED_SEC);
-        const call = analyze([...prior.slice(-119), f.candle], sig);
+        const call = analyze([...prior.slice(-119), f.candle], sig, {
+          secondsRemaining: 900 - HARD_CALL_ELAPSED_SEC,
+        });
         if (
           call.ready &&
           call.direction !== "flat" &&
@@ -1306,13 +1321,9 @@ function MarketDetail({
       : null;
   const kalshiClause = !a.ready
     ? ""
-    : a.kalshiDirection == null
-      ? m.kalshi?.yesPrice != null
-        ? " Kalshi's Yes price hasn't moved yet, so this is from the price chart."
-        : " There's no live Kalshi price right now, so this is from the price chart."
-      : a.kalshiAgrees
-        ? " Kalshi's money is moving the same way."
-        : " Kalshi's money is moving the other way — and the call follows Kalshi.";
+    : a.marketProbUp == null
+      ? " There's no live Kalshi price right now, so this is from the price chart only."
+      : ` Kalshi market says ${Math.round(a.marketProbUp)}% Up; our chart read is ${Math.round(a.adjustedProbUp)}% Up.`;
   const weakCaution =
     a.ready &&
     (lockStatus === "locked"
@@ -1850,10 +1861,10 @@ function MarketDetail({
         {a.ready && a.kalshiDirection != null && (
           <div className="mt-3 grid grid-cols-2 gap-2">
             <StatCell
-              label="What Kalshi is doing"
+              label="What the Kalshi market says"
               value={`${a.kalshiDirection === "up" ? "UP" : "DOWN"} · Yes ${fmtCents(a.kalshiYesPrice)}${a.kalshiYesChange != null && Math.abs(a.kalshiYesChange) >= 0.5 ? ` (${a.kalshiYesChange >= 0 ? "+" : "−"}${fmtCents(Math.abs(a.kalshiYesChange))} this 15 min)` : ""}`}
               color={a.kalshiDirection === "up" ? UP : DOWN}
-              hint="Kalshi buyers are pushing the Yes price up or down. The call listens to this."
+              hint="The Yes price is the market's probability of UP. The call starts from it; our chart read adjusts it by at most 10 points."
             />
             <StatCell
               label="What the price chart is doing"
@@ -1966,9 +1977,12 @@ function MarketDetail({
           />
         </div>
         <p className="mt-2 text-sm text-[var(--dim)]">
-          This number says how shaky the trend looks, from 0 (rock
-          solid) to 100 (about to flip). It counts the warning signs
-          below. It is a warning light, not a promise.
+          This number says how likely the read is to flip sides
+          before the window ends, from 0 (rock solid) to 100 (about
+          to flip). It comes from how far our chart read sits from
+          50%, how much time is left, how much the Yes price has
+          moved, and the warning signs below. It is a warning light,
+          not a promise.
         </p>
         <div className="mt-3">
           <SignalList signals={a.flipFactors} hitMeans="warn" />
@@ -2106,9 +2120,10 @@ function MarketDetail({
         every 10 seconds. You get a probability lean from the start
         of each 15 minutes; 7 minutes in, the call locks only if
         flip risk is under 40 — at 40 or higher there is no call
-        that window at all. The lean and the call come from
-        Kalshi's Yes price movement and the price trend together —
-        if they disagree, the call follows Kalshi. The LEANING
+        that window at all. The lean and the call start from
+        Kalshi's Yes price — the market's probability of UP — with
+        our chart read adjusting it by at most 10 points for the
+        price trend. The LEANING
         marker shows which way the lean pointed in the first
         minute; LOCKED shows the call as it stood when it locked
         (no marker when the window sat out). Last trade {fmtTimeSec(m.marketTime)} · numbers as
@@ -2377,9 +2392,9 @@ export function App() {
               like "68% chance this ends UP". Seven minutes in, the
               call locks UP or DOWN only if flip risk is under 40 —
               at 40 or higher there is no call that window at all,
-              just the lean. Both come
-              from Kalshi's Yes price movement and the price trend
-              together — if they disagree, the call follows Kalshi.
+              just the lean. Both start from Kalshi's Yes price —
+              the market's probability of UP — with our chart read
+              adjusting it by at most 10 points for the price trend.
               Prices: Yahoo Finance and Kalshi. Calls are a reading of
               the charts, not financial advice.
             </p>

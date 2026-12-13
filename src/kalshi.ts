@@ -10,10 +10,10 @@
 // the ticker changes (a new window). A new sample is appended when
 // the price moved or at least ~5 seconds passed since the last one.
 //
-// The contract's direction IS its Yes movement: rising points UP,
-// falling points DOWN, flat gives no direction. The Yes price LEVEL
-// (at/above vs below 50¢) never sets the direction — the level is
-// carried by yesPrice itself, as information only.
+// The contract's direction is the market's side from the Yes
+// LEVEL: the price is the market's probability of UP, so >= 50¢
+// points UP and below 50¢ points DOWN. Movement (yesChange /
+// yesTrend) is information only.
 
 import type { KalshiContract } from "./api";
 
@@ -59,9 +59,8 @@ export function withYesHistory(
   const yesChange = next.yesPrice - yesStart;
   const yesTrend: KalshiContract["yesTrend"] =
     yesChange >= 1 ? "up" : yesChange <= -1 ? "down" : "flat";
-  // The contract's direction IS its Yes movement: rising points up,
-  // falling points down, flat gives no direction. Never the level.
+  // Direction from the Yes level (market probability side).
   const direction: KalshiContract["direction"] =
-    yesTrend === "up" ? "up" : yesTrend === "down" ? "down" : null;
+    next.yesPrice >= 50 ? "up" : "down";
   return { ...next, direction, yesStart, yesStartExact, yesChange, yesTrend, yesHistory: windowed };
 }

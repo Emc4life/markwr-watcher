@@ -67,16 +67,35 @@ export function lockCheckInSec(nowSec: number): number | null {
 }
 
 /**
- * The lean percentage to display. Early in the window the readings
- * are thin — Kalshi's Yes price has barely had time to move — so
- * the lean starts closer to 50% and reaches its full strength by
- * the lock check, as more of the window is observed.
+ * The lean percentage to display: the adjusted probability of the
+ * lean side (Kalshi market probability + capped trend edge). No
+ * early-window damping — the market price is a real probability
+ * from the first minute.
  */
-export function leanDisplayPct(a: Analysis, nowSec: number): number {
-  const elapsed = nowSec - Math.floor(nowSec / 900) * 900;
-  const factor =
-    0.25 + 0.75 * Math.min(1, elapsed / HARD_CALL_ELAPSED_SEC);
-  return Math.max(51, Math.round(50 + (a.leanPct - 50) * factor));
+export function leanDisplayPct(a: Analysis, _nowSec: number): number {
+  return a.leanPct;
+}
+
+/** Both numbers, plainly: market probability vs our chart read. */
+export function ProbLine({ a }: { a: Analysis }) {
+  if (!a.ready) return null;
+  if (a.marketProbUp == null) {
+    return (
+      <p className="mt-1.5 text-xs text-[var(--dim)]">
+        No live Kalshi price right now — this read is from the price
+        chart only ({Math.round(a.adjustedProbUp)}% Up).
+      </p>
+    );
+  }
+  return (
+    <p className="mt-1.5 text-xs text-[var(--dim)]">
+      Kalshi market says {Math.round(a.marketProbUp)}% Up · our
+      chart read {Math.round(a.adjustedProbUp)}% Up
+      {a.kalshiYesChange != null && Math.abs(a.kalshiYesChange) >= 0.5
+        ? ` · Yes ${fmtCents(a.kalshiYesStart)} → ${fmtCents(a.kalshiYesPrice)} this 15 min`
+        : ""}
+    </p>
+  );
 }
 
 function CallBadge({
@@ -305,6 +324,7 @@ export function CallArea({
         dir={lockStatus === "locked" ? (display?.direction ?? null) : null}
         lockConfidence={display?.lockConfidence ?? null}
       />
+      {!paused && <ProbLine a={a} />}
       {paused ? (
         <p className="mt-2 text-xs text-[var(--dim)]">
           The market is closed right now, so there is no lean. It
@@ -358,9 +378,8 @@ export function CallArea({
 }
 
 /**
- * While the lock check is still coming, say when it lands and show
- * the readings the lean is made from — the Kalshi Yes movement and
- * the underlying trend — clearly labeled as a lean, not the call.
+ * While the lock check is still coming, say when it lands. The two
+ * numbers behind the lean (market vs chart read) are in ProbLine.
  */
 function LeanNote({
   a,
@@ -370,20 +389,11 @@ function LeanNote({
   lockCheckIn: number | null;
 }) {
   if (!a.ready) return null;
-  const trendWord = a.underlyingDirection === "up" ? "UP" : "DOWN";
-  const kalshiTxt =
-    a.kalshiYesPrice == null
-      ? "no Kalshi price yet this window"
-      : a.kalshiYesChange != null && Math.abs(a.kalshiYesChange) >= 0.5
-        ? `Kalshi Yes ${fmtCents(a.kalshiYesStart)} → ${fmtCents(a.kalshiYesPrice)} (${a.kalshiYesChange >= 0 ? "+" : "−"}${fmtCents(Math.abs(a.kalshiYesChange))}, ${a.kalshiYesChange >= 0 ? "rising" : "falling"})`
-        : `Kalshi Yes ${fmtCents(a.kalshiYesPrice)}, flat so far`;
   return (
     <p className="mt-2 text-xs text-[var(--dim)]">
       {lockCheckIn != null
         ? `Lock check in ${fmtCountdown(lockCheckIn)} — 7 minutes into this 15 minutes, the call locks only if flip risk is under 40. This is a lean, not the call yet.`
-        : "Lock check due — the call locks only if flip risk is under 40. This is a lean, not the call yet."}{" "}
-      So far: {kalshiTxt} · 15-min trend leans {trendWord}.
+        : "Lock check due — the call locks only if flip risk is under 40. This is a lean, not the call yet."}
     </p>
   );
 }
-
