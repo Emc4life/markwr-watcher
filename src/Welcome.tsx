@@ -55,7 +55,7 @@ const STEPS: Step[] = [
   {
     icon: Clock,
     title: "The lean, then the call",
-    body: "For the first 10 minutes of each window, every card shows a probability lean — like \"68% chance this ends UP\" — updating as the market moves. Then, 5 minutes before the window closes, you get one plain hard call: CALL: UP or CALL: DOWN. Both watch the same two things: the price trend, and which way Kalshi's Yes price is moving. Rising points up, falling points down.",
+    body: "For the first 7 minutes of each window, every card shows a probability lean — like \"68% chance this ends UP\" — updating as the market moves. Seven minutes in comes the lock check: if flip risk is under 40, you get one plain call, CALL: UP or CALL: DOWN, locked for the rest of the window. If flip risk is 40 or higher, there is no call that window at all — just the lean, because the call would be too likely to flip. Either way, the flip warning shows whenever flip risk is high. Both watch the same two things: the price trend, and which way Kalshi's Yes price is moving. Rising points up, falling points down.",
   },
   {
     icon: MousePointerClick,

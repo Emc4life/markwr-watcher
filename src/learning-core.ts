@@ -20,22 +20,41 @@ export type FlipBucket = "low" | "medium" | "high";
 export interface WindowOutcome {
   s: string; // market symbol
   w: number; // window start, epoch seconds
-  first: CallDir; // hard-call direction (made 10 minutes into the window)
+  first: CallDir; // locked-call direction (locked 7 minutes into the window)
   final: CallDir; // call direction at the close
-  conf: StrengthBucket; // confidence bucket at the hard call
-  flip: FlipBucket; // flip-risk bucket at the hard call
-  flips: number; // confirmed flips after the hard call
+  conf: StrengthBucket; // confidence bucket at the lock
+  flip: FlipBucket; // flip-risk bucket at the lock
+  flips: number; // confirmed flips after the lock
+  // First minute mark after the lock (8..15) where the reconstructed
+  // direction differed from the locked direction. Null when it never
+  // flipped or the minute cannot be reconstructed honestly. Older
+  // outcomes may not carry the field.
+  flipAtMin?: number | null;
   out: CallDir; // actual outcome: closed candle's close vs its open
+}
+
+export interface SatOutWindow {
+  s: string;
+  w: number;
+  flipRisk: number; // flip risk at the 7-minute lock check
 }
 
 export interface LearningState {
   outcomes: WindowOutcome[];
+  satOuts?: SatOutWindow[];
 }
+
+export type LockStatus = "pending" | "locked" | "sat-out";
 
 export interface ConfirmedCall {
   direction: CallDir | null;
   flipFrom: CallDir | null;
   flipAt: number | null; // epoch seconds the confirmed flip happened
+  lockStatus: LockStatus;
+  lockedDir: CallDir | null;
+  lockConf: StrengthBucket | null;
+  lockConfidence: number | null;
+  lockFlipRisk: number | null;
 }
 
 export function flipBucket(flipRisk: number): FlipBucket {
@@ -43,13 +62,24 @@ export function flipBucket(flipRisk: number): FlipBucket {
 }
 
 /**
- * Seconds into the 15-minute window when the hard call is made:
- * 10 minutes in, 5 minutes before the window closes. Before that
- * the card shows a probability lean instead of a call.
+ * Seconds into the 15-minute window when the one-time lock check
+ * happens: 7 minutes in. Before that the card shows a probability
+ * lean. At the check, the call locks only when flip risk is below
+ * LOCK_FLIP_RISK_THRESHOLD; otherwise there is no call that window
+ * at all (the lean keeps showing to the close).
  */
-export const HARD_CALL_ELAPSED_SEC = 600;
+export const HARD_CALL_ELAPSED_SEC = 420;
+export const LOCK_FLIP_RISK_THRESHOLD = 40;
 
-/** The hard call is live from 10 minutes into the window until it closes. */
+export function decideLock(
+  elapsedSec: number,
+  flipRisk: number,
+): LockStatus {
+  if (elapsedSec < HARD_CALL_ELAPSED_SEC) return "pending";
+  return flipRisk < LOCK_FLIP_RISK_THRESHOLD ? "locked" : "sat-out";
+}
+
+/** True once the 7-minute lock check is due in this window. */
 export function isCallLive(nowSec: number): boolean {
   const elapsed = nowSec - Math.floor(nowSec / 900) * 900;
   return elapsed >= HARD_CALL_ELAPSED_SEC && elapsed < 900;
@@ -124,7 +154,7 @@ export function holdLine(
 ): string | null {
   const { held, total } = holdStats(state, symbol);
   if (total < MIN_SAMPLES) return null;
-  return `Calls like this one have held ${held} time${held === 1 ? "" : "s"} out of ${total}.`;
+  return `Locked calls like this one have held ${held} time${held === 1 ? "" : "s"} out of ${total}.`;
 }
 
 /** Shown while a market has only 1–2 finished windows: the app is
@@ -143,7 +173,7 @@ export interface BucketStats {
   total: number;
 }
 
-/** Of the finished windows where the hard call was made with this
+/** Of the finished locked windows where the call locked with this
  *  confidence, how many pointed the same way the price actually ended. */
 export function accuracyByConfidence(
   state: LearningState,
@@ -159,7 +189,8 @@ export function scorecardLine(state: LearningState): string | null {
   const { held, total } = holdStats(state);
   if (total === 0) return null;
   const flipped = total - held;
-  return `So far on this device: ${total} call${total === 1 ? "" : "s"} finished — ${held} held to the end, ${flipped} flipped.`;
+  const satOut = state.satOuts?.length ?? 0;
+  return `So far on this device: ${total} locked call${total === 1 ? "" : "s"} finished — ${held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}.`;
 }
 
 // --- Shared (server-side) stats --------------------------------------
@@ -191,9 +222,16 @@ export interface SharedStats {
       final: CallDir;
       conf: StrengthBucket;
       flips: number;
+      flipAtMin?: number | null;
       out: CallDir;
     }>
   >;
+  // Windows sat out at the 7-minute lock check because flip risk
+  // was 40 or higher. Hold/accuracy rates above describe locked
+  // windows only.
+  satOut?: number;
+  perMarketSatOut?: Record<string, number>;
+  satOutRecent?: Record<string, Array<{ w: number; flipRisk: number }>>;
 }
 
 /** Fetch the shared aggregates; null when the store is unconfigured,
@@ -233,14 +271,15 @@ export function sharedHoldLine(
   if (!stats) return null;
   const s = stats.perMarket[symbol];
   if (!s || s.total < MIN_SAMPLES) return null;
-  return `Calls like this one have held ${s.held} time${s.held === 1 ? "" : "s"} out of ${s.total} (from all devices).`;
+  return `Locked calls like this one have held ${s.held} time${s.held === 1 ? "" : "s"} out of ${s.total} (from all devices).`;
 }
 
 /** Shared scorecard line — null until the shared store has any outcome. */
 export function sharedScorecardLine(stats: SharedStats | null): string | null {
   if (!stats || stats.total === 0) return null;
   const flipped = stats.total - stats.held;
-  return `Shared learning: ${stats.total} call${stats.total === 1 ? "" : "s"} finished — ${stats.held} held to the end, ${flipped} flipped.`;
+  const satOut = stats.satOut ?? 0;
+  return `Shared learning: ${stats.total} locked call${stats.total === 1 ? "" : "s"} finished — ${stats.held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}.`;
 }
 
 /** Shared accuracy for one confidence bucket — null when no shared stats. */

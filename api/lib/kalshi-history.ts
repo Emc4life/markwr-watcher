@@ -54,14 +54,14 @@ function minuteYes(c: KalshiCandle): number | null {
  * treats Kalshi as giving no direction, exactly as the client does
  * when the Yes price has not moved.
  */
-export async function fetchKalshiWindowSignal(
+async function fetchWindowCandles(
   symbol: string,
-  ticker: string | null,
+  ticker: string,
   windowStart: number,
   endTs: number,
-): Promise<KalshiSignal | null> {
+): Promise<KalshiCandle[] | null> {
   const entry = WATCHLIST.find((w) => w.symbol === symbol);
-  if (!entry || !ticker) return null;
+  if (!entry) return null;
   const url =
     `${KALSHI_BASE}/series/${encodeURIComponent(entry.kalshiSeries)}` +
     `/markets/${encodeURIComponent(ticker)}/candlesticks` +
@@ -79,25 +79,72 @@ export async function fetchKalshiWindowSignal(
         c.end_period_ts > windowStart &&
         c.end_period_ts <= endTs,
     );
-    if (cs.length === 0) return null;
-    const first = cs[0];
-    const last = cs[cs.length - 1];
-    if (!first || !last) return null;
-    // Yes price at the window start: the first minute's open, else
-    // its first computed price. Yes price now: the last minute's price.
-    const startPrice =
-      kNum(first.price?.open_dollars) ?? minuteYes(first);
-    const nowPrice = minuteYes(last);
-    if (startPrice == null || nowPrice == null) return null;
-    const yesStart = startPrice * 100;
-    const yesPrice = nowPrice * 100;
-    const yesChange = yesPrice - yesStart;
-    const yesTrend: KalshiSignal["yesTrend"] =
-      yesChange >= 1 ? "up" : yesChange <= -1 ? "down" : "flat";
-    return { yesPrice, yesStart, yesChange, yesTrend };
+    cs.sort(
+      (a, b) => (a.end_period_ts ?? 0) - (b.end_period_ts ?? 0),
+    );
+    return cs.length > 0 ? cs : null;
   } catch {
     return null;
   }
+}
+
+function signalFromCandles(cs: KalshiCandle[]): KalshiSignal | null {
+  const first = cs[0];
+  const last = cs[cs.length - 1];
+  if (!first || !last) return null;
+  // Yes price at the window start: the first minute's open, else
+  // its first computed price. Yes price now: the last minute's price.
+  const startPrice =
+    kNum(first.price?.open_dollars) ?? minuteYes(first);
+  const nowPrice = minuteYes(last);
+  if (startPrice == null || nowPrice == null) return null;
+  const yesStart = startPrice * 100;
+  const yesPrice = nowPrice * 100;
+  const yesChange = yesPrice - yesStart;
+  const yesTrend: KalshiSignal["yesTrend"] =
+    yesChange >= 1 ? "up" : yesChange <= -1 ? "down" : "flat";
+  return { yesPrice, yesStart, yesChange, yesTrend };
+}
+
+export async function fetchKalshiWindowSignal(
+  symbol: string,
+  ticker: string | null,
+  windowStart: number,
+  endTs: number,
+): Promise<KalshiSignal | null> {
+  if (!ticker) return null;
+  const cs = await fetchWindowCandles(symbol, ticker, windowStart, endTs);
+  return cs ? signalFromCandles(cs) : null;
+}
+
+/**
+ * The Yes-movement signal as of each minute mark of the window
+ * (keys 1..15, minutes into the window), from ONE candlestick
+ * fetch. Used to reconstruct when a locked call flipped. A minute
+ * with no candlestick history up to it maps to null — the caller
+ * skips that minute rather than guessing its direction.
+ */
+export async function fetchKalshiMinuteSignals(
+  symbol: string,
+  ticker: string | null,
+  windowStart: number,
+): Promise<Map<number, KalshiSignal | null> | null> {
+  if (!ticker) return null;
+  const cs = await fetchWindowCandles(
+    symbol,
+    ticker,
+    windowStart,
+    windowStart + 900,
+  );
+  if (!cs) return null;
+  const out = new Map<number, KalshiSignal | null>();
+  for (let minute = 1; minute <= 15; minute++) {
+    const upTo = cs.filter(
+      (c) => (c.end_period_ts ?? 0) <= windowStart + minute * 60,
+    );
+    out.set(minute, upTo.length > 0 ? signalFromCandles(upTo) : null);
+  }
+  return out;
 }
 
 export type KalshiTickerLookup =

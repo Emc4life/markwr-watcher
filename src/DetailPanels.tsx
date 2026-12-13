@@ -6,7 +6,13 @@
 import { useState } from "react";
 import { ChevronDown, SlidersHorizontal } from "lucide-react";
 import type { BookLevel, DetailBook } from "./api";
-import { fmtCents, fmtClock, fmtCountdown, fmtPrice } from "./format";
+import {
+  fmtCents,
+  fmtClock,
+  fmtCountdown,
+  fmtPrice,
+  fmtTime,
+} from "./format";
 
 const UP = "var(--up)";
 const DOWN = "var(--down)";
@@ -312,9 +318,11 @@ export interface PastCycle {
   start: number;
   end: number;
   result: "up" | "down";
-  call: "up" | "down" | null; // our hard call, when recorded
+  call: "up" | "down" | null; // our locked call, when recorded
   held: boolean | null; // call held to the close without flipping
   right: boolean | null; // call matched the result
+  flipAtMin?: number | null; // minute the locked call first flipped, when known
+  satOut?: boolean; // window sat out at the lock check — no call at all
 }
 
 export function PastCyclesPanel({
@@ -376,7 +384,13 @@ export function PastCyclesPanel({
                   </td>
                   <td className="py-1.5 text-xs text-[var(--dim)]">
                     {c.call == null ? (
-                      "—"
+                      c.satOut ? (
+                        <span style={{ color: "var(--warn)" }}>
+                          sat out — too flippy
+                        </span>
+                      ) : (
+                        "—"
+                      )
                     ) : (
                       <span>
                         <span
@@ -388,7 +402,11 @@ export function PastCyclesPanel({
                           {c.call === "up" ? "UP" : "DOWN"}
                         </span>{" "}
                         {c.right ? "· right" : "· wrong"}
-                        {c.held === false ? " · flipped" : ""}
+                        {c.held === false
+                          ? c.flipAtMin != null
+                            ? ` · flipped ${c.flipAtMin} min in (${fmtTime(c.w + c.flipAtMin * 60)})`
+                            : " · flipped"
+                          : ""}
                       </span>
                     )}
                   </td>
@@ -401,9 +419,12 @@ export function PastCyclesPanel({
       <p className="mt-2 text-sm text-[var(--dim)]">
         The last {cycles.length || 10} finished 15-minute windows:
         where the price started, where it ended, and which way it
-        went. "Our call" is the hard call this app made 5 minutes
-        before that window closed, when it was recorded — a dash
-        means no call was recorded for that window.
+        went. "Our call" locked 7 minutes into the window, and only
+        when flip risk was under 40 — "sat out" windows had no call
+        at all. When a locked call flipped, the flip time is
+        reconstructed minute by minute from the recorded history,
+        so it is precise to about a minute. A dash means no call
+        was recorded for that window.
       </p>
     </section>
   );
@@ -414,14 +435,18 @@ export function PastCyclesPanel({
 export function StabilityPanel({
   score,
   lockedDir,
+  satOut = false,
 }: {
-  /** 0–100, or null while waiting for the hard call. */
+  /** 0–100, or null before the lock check or in a sat-out window. */
   score: number | null;
   lockedDir: "up" | "down" | null;
+  satOut?: boolean;
 }) {
   const word =
     score == null
-      ? "WAITING"
+      ? satOut
+        ? "NO CALL"
+        : "WAITING"
       : score >= 75
         ? "STEADY"
         : score >= 50
@@ -447,7 +472,9 @@ export function StabilityPanel({
       </h3>
       <p className="mt-1 text-sm text-[var(--dim)]">
         {score == null
-          ? "no hard call yet · still leaning"
+          ? satOut
+            ? "no call this window — too likely to flip"
+            : "no locked call yet · still leaning"
           : `since the call locked ${lockedDir === "up" ? "UP" : "DOWN"}`}
       </p>
       <div className="mt-3 font-mono text-4xl font-bold text-[var(--text)]">
@@ -477,7 +504,9 @@ export function StabilityPanel({
       </div>
       <p className="mt-2 text-left text-sm text-[var(--dim)]">
         {score == null
-          ? "The score starts the moment the hard call locks, 5 minutes before the window closes."
+          ? satOut
+            ? "Flip risk was too high at the 7-minute check, so nothing locked and there is no stability score. The lean keeps updating until the window ends."
+            : "The score starts when the call locks, 7 minutes into the window — and only if flip risk is under 40 then. At 40 or higher there is no call that window at all."
           : "How steady the locked call looks. It starts from how shaky the trend is, loses points if the call has flipped since it locked, and gains a few points for every minute it holds."}
       </p>
     </section>

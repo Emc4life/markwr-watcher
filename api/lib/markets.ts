@@ -355,6 +355,26 @@ const quoteCache = new Map<string, CacheRow<Quote>>();
 // active contract — which is a real answer, not a failure.
 const kalshiCache = new Map<string, CacheRow<KalshiContract | null>>();
 
+/** 15-minute candles for one symbol (shared cache with getMarkets). */
+export async function getSymbolCandles(
+  symbol: string,
+): Promise<Candle[] | null> {
+  const entry = WATCHLIST.find((w) => w.symbol === symbol);
+  if (!entry) return null;
+  const now = Date.now();
+  const row = candleCache.get(symbol);
+  if (row && now - row.fetchedAt < CANDLE_TTL_MS) {
+    return row.payload.candles;
+  }
+  try {
+    const fetched = await fetchCandles(entry);
+    candleCache.set(symbol, { payload: fetched, fetchedAt: now });
+    return fetched.candles;
+  } catch {
+    return row?.payload.candles ?? null;
+  }
+}
+
 export interface MarketsResult {
   markets: Market[];
   serverTime: number; // epoch ms

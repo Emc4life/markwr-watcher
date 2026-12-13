@@ -15,7 +15,16 @@
 //
 // Cached ~9s per symbol, just under the client's 10-second poll.
 
-import { WATCHLIST, type WatchlistEntry } from "./markets.js";
+import {
+  getSymbolCandles,
+  WATCHLIST,
+  type WatchlistEntry,
+} from "./markets.js";
+import { fetchKalshiTickerForWindow } from "./kalshi-history.js";
+import {
+  loadState,
+  reconstructFlipMinute,
+} from "./shared-learning.js";
 
 const KALSHI_BASE = "https://api.elections.kalshi.com/trade-api/v2";
 const CACHE_TTL_MS = 9_000;
@@ -74,6 +83,11 @@ export interface DetailData {
   chance: ChancePoint[]; // current window, per minute
   book: DetailBook | null;
   bookError: string | null;
+  // Reconstructed flip minute (minutes into the window) for recent
+  // recorded calls that flipped but were stored before flip times
+  // were recorded, keyed by window start. Null = could not be
+  // reconstructed honestly from available history.
+  flipTimes: Record<string, number | null>;
 }
 
 function kNum(x: unknown): number | null {
@@ -306,6 +320,73 @@ async function fetchBook(ticker: string): Promise<DetailBook> {
 
 const cache = new Map<string, { payload: DetailData; fetchedAt: number }>();
 
+// Flip times for finished windows never change; cache per window.
+// Nulls (history unavailable) retry after an hour, not every poll.
+const flipTimeCache = new Map<
+  string,
+  { minute: number | null; at: number }
+>();
+
+async function getFlipTimes(
+  symbol: string,
+  windowStart: number,
+): Promise<Record<string, number | null>> {
+  const out: Record<string, number | null> = {};
+  try {
+    const state = await loadState();
+    if (!state) return out;
+    const targets = state.outcomes
+      .filter(
+        (o) =>
+          o.s === symbol &&
+          o.w < windowStart &&
+          o.first !== o.final &&
+          o.flipAtMin == null,
+      )
+      .slice(-12);
+    if (targets.length === 0) return out;
+    const candles = await getSymbolCandles(symbol);
+    if (!candles) return out;
+    await Promise.all(
+      targets.map(async (o) => {
+        const key = `${symbol}:${o.w}`;
+        const hit = flipTimeCache.get(key);
+        if (hit && (hit.minute != null || Date.now() - hit.at < 3600_000)) {
+          out[String(o.w)] = hit.minute;
+          return;
+        }
+        const closed = candles.find((c) => c.t === o.w);
+        if (!closed) return;
+        const look = await fetchKalshiTickerForWindow(symbol, o.w);
+        if (look.status !== "found") {
+          // Cannot tell whether the original call had a Kalshi
+          // signal — do not reconstruct trend-only and call it the
+          // flip time.
+          out[String(o.w)] = null;
+          flipTimeCache.set(key, { minute: null, at: Date.now() });
+          return;
+        }
+        const minute = await reconstructFlipMinute({
+          symbol,
+          ticker: look.ticker,
+          windowStart: o.w,
+          priorCandles: candles,
+          closedCandle: closed,
+          lockedDir: o.first,
+          // Outcomes stored before flip times existed locked at the
+          // old 10-minute mark; newer ones at 7 minutes.
+          lockElapsedSec: "flipAtMin" in o ? 420 : 600,
+        });
+        out[String(o.w)] = minute;
+        flipTimeCache.set(key, { minute, at: Date.now() });
+      }),
+    );
+  } catch {
+    // Flip times are an extra; the detail view works without them.
+  }
+  return out;
+}
+
 export async function getDetail(symbol: string): Promise<DetailData | null> {
   const entry = WATCHLIST.find((w) => w.symbol === symbol);
   if (!entry) return null;
@@ -316,9 +397,10 @@ export async function getDetail(symbol: string): Promise<DetailData | null> {
   const nowSec = Math.floor(now / 1000);
   const windowStart = Math.floor(nowSec / 900) * 900;
 
-  const [barsR, contractR] = await Promise.allSettled([
+  const [barsR, contractR, flipTimesR] = await Promise.allSettled([
     fetchMinuteBars(entry, nowSec),
     fetchContract(entry, nowSec),
+    getFlipTimes(symbol, windowStart),
   ]);
 
   const minuteBars = barsR.status === "fulfilled" ? barsR.value : [];
@@ -361,6 +443,7 @@ export async function getDetail(symbol: string): Promise<DetailData | null> {
     chance,
     book,
     bookError,
+    flipTimes: flipTimesR.status === "fulfilled" ? flipTimesR.value : {},
   };
   cache.set(symbol, { payload, fetchedAt: now });
   return payload;

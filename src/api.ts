@@ -128,6 +128,7 @@ export interface DetailData {
   chance: ChancePoint[];
   book: DetailBook | null;
   bookError: string | null;
+  flipTimes: Record<string, number | null>;
 }
 
 export async function fetchDetail(symbol: string): Promise<DetailData> {

@@ -18,8 +18,9 @@
 // Analysis (kalshiAgrees / callFollowsKalshi / underlyingDirection vs
 // kalshiDirection) so the card and detail view can show both sides.
 // The same direction also drives the probability lean shown for the
-// first 10 minutes of the window (leanPct, mapped from confidence);
-// the hard call itself is made 5 minutes before the window closes.
+// first 7 minutes of the window (leanPct, mapped from confidence);
+// at 7 minutes in the call locks only if flip risk is under 40 —
+// otherwise there is no call that window at all.
 // A scan back over recent candles detects when the underlying call last
 // flipped, and exhaustion signals estimate how likely the current trend
 // is to flip next. The downtrend "bounce" panel scores the classic
@@ -325,8 +326,8 @@ export function analyze(
       : confidence >= 40
         ? "Medium"
         : "Weak";
-  // Probability lean for the first 10 minutes of the window: how
-  // likely the lean side (the same direction the hard call would
+  // Probability lean for the first 7 minutes of the window: how
+  // likely the lean side (the same direction the call would
   // take right now) is to end the window, mapped smoothly from
   // confidence. The quadratic keeps Weak leans just above 50
   // (51–57), Medium higher (57–68) and Strong highest (69–92);

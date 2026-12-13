@@ -1,17 +1,18 @@
 // Yahoo 1-minute bars for one 15-minute window, used by the shared
-// recorder to rebuild the forming candle as it stood at the hard
-// call (10 minutes into the window), no matter when the recorder
+// recorder to rebuild the forming candle as it stood at the lock
+// check (7 minutes into the window), no matter when the recorder
 // actually runs.
 //
-// The hard call is made 5 minutes before the window closes, but the
+// The lock check happens 7 minutes into the window, but the
 // recorder's trigger jitters by several minutes, so a run can land
-// before the hard call exists or after the window closed. The
-// snapshot must still be the call as of the 10-minute mark — never
-// a later reading dressed up as the hard call — so the forming
-// candle is reconstructed from history: open = the window open,
-// high/low/close from the 1-minute bars up to the 10-minute mark.
-// When that history is unavailable or too thin, the caller skips
-// the window rather than guess.
+// before the check exists or after the window closed. The snapshot
+// must still be the decision as of the 7-minute mark — never a
+// later reading dressed up as the lock — so the forming candle is
+// reconstructed from history: open = the window open, high/low/
+// close from the 1-minute bars up to the mark. The same rebuild at
+// later minute marks finds when a locked call flipped. When that
+// history is unavailable or too thin, the caller skips rather than
+// guess.
 
 import type { Candle } from "../../src/analysis.js";
 
@@ -108,25 +109,33 @@ export async function fetchMinuteBars(
 }
 
 /**
- * The forming 15-minute candle as of the 10-minute mark, rebuilt
- * from 1-minute bars. `openPrice` is the window open from the
- * 15-minute candle when known; otherwise the first minute bar's
- * open stands in. Returns null when the bars are too thin to be an
- * honest picture of the window at the mark: fewer than 6 of the 10
- * minute bars, no bar in the first 2 minutes, or nothing traded in
- * the last 3 minutes before the mark (the close would be stale).
+ * The forming 15-minute candle as of `markElapsedSec` into the
+ * window (420 for the lock check, later marks for flip timing),
+ * rebuilt from 1-minute bars in [windowStart, windowStart+mark).
+ * `openPrice` is the window open from the 15-minute candle when
+ * known; otherwise the first minute bar's open stands in. Returns
+ * null when the bars are too thin to be an honest picture at the
+ * mark: fewer than 60% of the minute bars, no bar in the first 2
+ * minutes, or nothing traded in the last 3 minutes before the mark
+ * (the close would be stale).
  */
 export function reconstructFormingCandle(
   bars: MinuteBar[],
   windowStart: number,
   openPrice: number | null,
+  markElapsedSec = 420,
 ): Candle | null {
-  if (bars.length < 6) return null;
-  const first = bars[0];
-  const last = bars[bars.length - 1];
+  const inRange = bars.filter(
+    (b) => b.t >= windowStart && b.t < windowStart + markElapsedSec,
+  );
+  const expected = Math.round(markElapsedSec / 60);
+  if (inRange.length < Math.ceil(expected * 0.6)) return null;
+  const first = inRange[0];
+  const last = inRange[inRange.length - 1];
   if (!first || !last) return null;
   if (first.t > windowStart + 60) return null;
-  if (last.t < windowStart + 420) return null;
+  if (last.t < windowStart + markElapsedSec - 180) return null;
+  bars = inRange;
   const o = openPrice ?? first.o;
   const c = last.c;
   let h = Math.max(o, c);
