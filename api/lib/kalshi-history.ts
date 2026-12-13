@@ -99,3 +99,54 @@ export async function fetchKalshiWindowSignal(
     return null;
   }
 }
+
+export type KalshiTickerLookup =
+  | { status: "found"; ticker: string }
+  | { status: "none" }
+  | { status: "error" };
+
+/**
+ * The Kalshi contract ticker for a past 15-minute window, resolved
+ * by series and exact close time. The recorder needs it when it
+ * snapshots a window after the fact (the live feed only carries
+ * the current contract). "none" means Kalshi answered but listed
+ * no contract closing at that window's end; "error" means the
+ * lookup itself failed. The caller treats both as "cannot
+ * reconstruct honestly" and skips the window — a contract that
+ * existed but could not be found must not silently become a
+ * trend-only snapshot.
+ */
+export async function fetchKalshiTickerForWindow(
+  symbol: string,
+  windowStart: number,
+): Promise<KalshiTickerLookup> {
+  const entry = WATCHLIST.find((w) => w.symbol === symbol);
+  if (!entry) return { status: "error" };
+  const close = windowStart + 900;
+  const url =
+    `${KALSHI_BASE}/markets?series_ticker=` +
+    `${encodeURIComponent(entry.kalshiSeries)}` +
+    `&min_close_ts=${close - 60}&max_close_ts=${close + 60}&limit=10`;
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return { status: "error" };
+    const json = (await res.json()) as {
+      markets?: Array<Record<string, unknown>>;
+    };
+    for (const r of json.markets ?? []) {
+      const ct =
+        typeof r.close_time === "string"
+          ? Math.floor(Date.parse(r.close_time) / 1000)
+          : null;
+      if (ct === close && typeof r.ticker === "string") {
+        return { status: "found", ticker: r.ticker };
+      }
+    }
+    return { status: "none" };
+  } catch {
+    return { status: "error" };
+  }
+}

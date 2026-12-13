@@ -15,14 +15,42 @@ import {
   TrendingUp,
   TriangleAlert,
 } from "lucide-react";
-import { fetchMarkets, type MarketData } from "./api";
+import { fetchDetail, fetchMarkets, type DetailData, type MarketData } from "./api";
 import { withYesHistory } from "./kalshi";
 import { analyze, type Analysis } from "./analysis";
-import { CandleChart } from "./CandleChart";
+import {
+  DetailChart,
+  type ChartMarker,
+  type ChartPanel,
+  type CrossMark,
+} from "./DetailChart";
+import {
+  BigCards,
+  IndicatorsMenu,
+  KalshiBookPanel,
+  loadToggles,
+  PastCyclesPanel,
+  saveToggles,
+  StabilityPanel,
+  type IndicatorToggles,
+  type PastCycle,
+} from "./DetailPanels";
+import {
+  aggregateBars,
+  bollinger,
+  emaSeries,
+  macdSeries,
+  rsiSeries,
+  squeezeMomentum,
+  stochastic,
+  superTrend,
+  waveTrend,
+} from "./indicators";
 import { Sparkline } from "./Sparkline";
 import { DonateButton, Welcome } from "./Welcome";
 import {
   accuracyByConfidence,
+  HARD_CALL_ELAPSED_SEC,
   holdLine,
   kalshiSignal,
   learningNote,
@@ -41,6 +69,7 @@ import {
 import {
 fmtAgo,
 fmtCents,
+fmtClock,
 fmtCountdown,
 fmtPct,
 fmtPrice,
@@ -75,7 +104,7 @@ function topReasons(a: Analysis): string[] {
     if (/in the last hour/.test(r)) return 3;
     if (/push score is/.test(r)) return 4;
     if (/push behind the trend/.test(r)) return 5;
-    if (/last 8 candles/.test(r)) return 6;
+    if (/last 5 candles/.test(r)) return 6;
     return 99;
   };
   return a.reasons
@@ -116,36 +145,62 @@ function DirIcon({
 }
 
 /**
- * Seconds until the call is made for the current window, or null when
- * the call is live. The call is held until five minutes into the
- * 15-minute window so the market can settle and pick a lane; before
- * that the badge shows the waiting countdown instead of a call.
+ * Seconds until the hard call is made for the current window, or
+ * null when the hard call is live. The first 10 minutes show a
+ * probability lean; the hard call comes 5 minutes before the
+ * window closes.
  */
-function callWaitSec(nowSec: number): number | null {
+function hardCallInSec(nowSec: number): number | null {
   const elapsed = nowSec - Math.floor(nowSec / 900) * 900;
-  return elapsed < 300 ? 300 - elapsed : null;
+  return elapsed < HARD_CALL_ELAPSED_SEC
+    ? HARD_CALL_ELAPSED_SEC - elapsed
+    : null;
+}
+
+/**
+ * The lean percentage to display. Early in the window the readings
+ * are thin — Kalshi's Yes price has barely had time to move — so
+ * the lean starts closer to 50% and reaches its full strength by
+ * the hard call, as more of the window is observed.
+ */
+function leanDisplayPct(a: Analysis, nowSec: number): number {
+  const elapsed = nowSec - Math.floor(nowSec / 900) * 900;
+  const factor =
+    0.25 + 0.75 * Math.min(1, elapsed / HARD_CALL_ELAPSED_SEC);
+  return Math.max(51, Math.round(50 + (a.leanPct - 50) * factor));
 }
 
 function CallBadge({
   a,
   big = false,
-  callInSec = null,
+  hardCallIn = null,
+  leanPct = 50,
+  paused = false,
   dir = null,
 }: {
   a: Analysis;
   big?: boolean;
-  callInSec?: number | null;
+  /**
+   * Seconds until the hard call, or null when it is live. While it
+   * counts down, the badge shows the probability lean instead of a
+   * call.
+   */
+  hardCallIn?: number | null;
+  /** The lean percentage to display (already damped for early readings). */
+  leanPct?: number;
+  /** Feed is paused (market closed): no lean on a paused feed. */
+  paused?: boolean;
   /**
    * The confirmed (displayed) call direction, from on-device
-   * learning. Once a call is live, the badge shows this — it only
-   * changes after the new direction shows up on 2 polls in a row —
-   * instead of the raw direction, which can flip on one wobbly
-   * reading. Null before the call goes live, when the badge shows
-   * the ANALYZING countdown instead.
+   * learning. Once the hard call is live, the badge shows this — it
+   * only changes after the new direction shows up on 2 polls in a
+   * row — instead of the raw direction, which can flip on one
+   * wobbly reading. Null before the hard call, when the badge shows
+   * the probability lean instead.
    */
   dir?: "up" | "down" | null;
 }) {
-  if (a.ready && callInSec != null) {
+  if (a.ready && hardCallIn != null && paused) {
     return (
       <div
         className={`flex items-center gap-2 rounded-lg font-mono font-bold transition-colors duration-500 ${
@@ -159,15 +214,42 @@ function CallBadge({
         aria-live="off"
       >
         <Activity size={big ? 24 : 17} aria-hidden />
-        <span>ANALYZING — CALL IN {fmtCountdown(callInSec)}</span>
+        <span>PAUSED — market closed</span>
         <span className="ml-auto hidden font-sans text-xs font-normal sm:inline">
-          giving the market time to pick a direction
+          no lean while it is closed
+        </span>
+      </div>
+    );
+  }
+  if (a.ready && hardCallIn != null) {
+    // The probability lean: the side the hard call would take right
+    // now, as one plain percentage. Dashed border = not the hard
+    // call yet. The countdown to the hard call is in the note below.
+    const leanDir = a.direction === "down" ? "down" : "up";
+    return (
+      <div
+        className={`flex items-center gap-2 rounded-lg font-mono font-bold transition-colors duration-500 ${
+          big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
+        }`}
+        style={{
+          color: dirColor(leanDir),
+          background: `color-mix(in srgb, ${dirColor(leanDir)} 10%, transparent)`,
+          border: `1px dashed color-mix(in srgb, ${dirColor(leanDir)} 55%, transparent)`,
+        }}
+        aria-live="off"
+      >
+        <DirIcon d={leanDir} size={big ? 26 : 18} />
+        <span>
+          {leanPct}% chance this ends {leanDir === "up" ? "UP" : "DOWN"}
+        </span>
+        <span className="ml-auto font-sans text-xs font-normal opacity-80">
+          lean
         </span>
       </div>
     );
   }
   const label = !a.ready
-    ? "ANALYZING…"
+    ? "Still gathering candles…"
     : (dir ?? a.direction) === "up"
       ? "CALL: UP"
       : "CALL: DOWN";
@@ -262,17 +344,20 @@ function FlipWarning({
 }
 
 /**
- * The call block under each card and at the top of the detail view:
- * the badge itself, then either the "still watching" note (first five
- * minutes) or the flip warning. It owns its own one-second clock so
- * the countdown ticks without re-rendering the whole card — the card
- * around it only re-renders when fresh market data arrives.
+ * The call block under each card and at the top of the detail view.
+ * For the first 10 minutes of the window it shows the probability
+ * lean with a countdown to the hard call; in the last 5 minutes it
+ * shows the hard call, the flip warning and the hold line. It owns
+ * its own one-second clock so the countdown ticks without
+ * re-rendering the whole card — the card around it only re-renders
+ * when fresh market data arrives.
  */
 function CallArea({
   a,
   big = false,
   display = null,
   hold = null,
+  marketTime = null,
 }: {
   a: Analysis;
   big?: boolean;
@@ -284,20 +369,32 @@ function CallArea({
    * Null until the device has seen any finished windows.
    */
   hold?: string | null;
+  /** Last trade time, epoch seconds — decides the paused state. */
+  marketTime?: number | null;
 }) {
   const nowSec = useNowSec();
-  const waitSec = a.ready ? callWaitSec(nowSec) : null;
-  const live = waitSec == null;
+  const hardIn = a.ready ? hardCallInSec(nowSec) : null;
+  const live = hardIn == null;
+  const paused = marketTime == null || nowSec - marketTime > 180;
   return (
     <>
       <CallBadge
         a={a}
         big={big}
-        callInSec={waitSec}
+        hardCallIn={hardIn}
+        leanPct={leanDisplayPct(a, nowSec)}
+        paused={paused}
         dir={live ? (display?.direction ?? null) : null}
       />
-      {waitSec != null ? (
-        <WaitingNote a={a} callInSec={waitSec} />
+      {hardIn != null ? (
+        paused ? (
+          <p className="mt-2 text-xs text-[var(--dim)]">
+            The market is closed right now, so there is no lean. It
+            wakes up on its own when trading starts again.
+          </p>
+        ) : (
+          <LeanNote a={a} hardCallIn={hardIn} />
+        )
       ) : (
         <>
           <FlipWarning a={a} nowSec={nowSec} display={display} />
@@ -311,11 +408,11 @@ function CallArea({
 }
 
 /**
- * While the call is held for the first five minutes, show what is
- * being collected so far — the Kalshi Yes movement and the underlying
- * trend lean — clearly labeled as readings, not a call.
+ * While the hard call is still coming, say when it lands and show
+ * the readings the lean is made from — the Kalshi Yes movement and
+ * the underlying trend — clearly labeled as a lean, not the call.
  */
-function WaitingNote({ a, callInSec }: { a: Analysis; callInSec: number }) {
+function LeanNote({ a, hardCallIn }: { a: Analysis; hardCallIn: number }) {
   if (!a.ready) return null;
   const trendWord = a.underlyingDirection === "up" ? "UP" : "DOWN";
   const kalshiTxt =
@@ -326,9 +423,9 @@ function WaitingNote({ a, callInSec }: { a: Analysis; callInSec: number }) {
         : `Kalshi Yes ${fmtCents(a.kalshiYesPrice)}, flat so far`;
   return (
     <p className="mt-2 text-xs text-[var(--dim)]">
-      Collecting the first 5 minutes — call in {fmtCountdown(callInSec)}.
-      So far, not a call yet: {kalshiTxt} · 15-min trend leans {trendWord}{" "}
-      so far.
+      Hard call in {fmtCountdown(hardCallIn)} — 5 minutes before this
+      15 minutes ends. This is a lean, not the hard call yet. So far:{" "}
+      {kalshiTxt} · 15-min trend leans {trendWord}.
     </p>
   );
 }
@@ -976,7 +1073,12 @@ const MarketCard = memo(function MarketCard({
           </div>
 
           <div className="mt-3">
-            <CallArea a={a} display={display} hold={hold} />
+            <CallArea
+              a={a}
+              display={display}
+              hold={hold}
+              marketTime={m.marketTime}
+            />
           </div>
 
           <CardFooter m={m} />
@@ -1060,6 +1162,14 @@ function SignalList({
   );
 }
 
+type Timeframe = "1m" | "5m" | "15m";
+
+/** "2:16 ago" relative time for the event line. */
+function fmtAgoClock(epochSec: number, nowSec: number): string {
+  const s = Math.max(0, nowSec - epochSec);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} ago`;
+}
+
 function MarketDetail({
   m,
   onBack,
@@ -1081,33 +1191,594 @@ function MarketDetail({
 }) {
   const nowSec = useNowSec();
   const candles = useMemo(() => liveCandles(m), [m]);
-  const a = useMemo(
-    () => analyze(candles, kalshiSignal(m)),
-    [candles, m],
-  );
-  const waitSec = callWaitSec(nowSec);
+  const a = useMemo(() => analyze(candles, kalshiSignal(m)), [candles, m]);
+  const hardIn = hardCallInSec(nowSec);
+  const windowStart = Math.floor(nowSec / 900) * 900;
+  const elapsed = nowSec - windowStart;
   const feedAge = m.marketTime != null ? nowSec - m.marketTime : Infinity;
-  const closesIn =
-    feedAge <= 180 ? (Math.floor(nowSec / 900) + 1) * 900 - nowSec : null;
+  const paused = feedAge > 180;
+  const closesIn = paused ? null : windowStart + 900 - nowSec;
   const dayUp = (m.dayChangePct ?? 0) >= 0;
   const lastCandle = candles[candles.length - 1];
-  const effDir = waitSec == null ? (display?.direction ?? a.direction) : a.direction;
+  const effDir: "up" | "down" =
+    (hardIn == null ? (display?.direction ?? a.direction) : a.direction) ===
+    "down"
+      ? "down"
+      : "up";
   const target = lastCandle?.o ?? null;
-  const move =
-    m.price != null && target != null ? m.price - target : null;
+
+  const [timeframe, setTimeframe] = useState<Timeframe>("1m");
+  const [toggles, setToggles] = useState<IndicatorToggles>(() =>
+    loadToggles(),
+  );
+  const handleToggles = useCallback((t: IndicatorToggles) => {
+    setToggles(t);
+    saveToggles(t);
+  }, []);
+
+  // Detail data (1-minute bars, Kalshi chance/volume, order book),
+  // polled at the same calm 10-second cadence as the list.
+  const detailQuery = useQuery({
+    queryKey: ["detail", m.symbol],
+    queryFn: () => fetchDetail(m.symbol),
+    refetchInterval: 10000,
+    refetchIntervalInBackground: false,
+  });
+  const detail: DetailData | null = detailQuery.data ?? null;
+
+  const strike =
+    detail?.kalshi?.strike ?? m.kalshi?.targetPrice ?? target;
+  const strikeIsKalshi =
+    detail?.kalshi?.strike != null || m.kalshi?.targetPrice != null;
+  const strikeWord = strikeIsKalshi ? "strike" : "starting price";
+  const dist =
+    m.price != null && strike != null ? m.price - strike : null;
+
+  // 1-minute bars with the live price folded into the forming bar.
+  const minuteBars = useMemo(() => {
+    const bars = (detail?.minuteBars ?? []).map((b) => ({ ...b }));
+    if (m.price != null && m.marketTime != null && bars.length > 0) {
+      const last = bars[bars.length - 1];
+      if (last && m.marketTime >= last.t && m.marketTime < last.t + 60) {
+        last.c = m.price;
+        last.h = Math.max(last.h, m.price);
+        last.l = Math.min(last.l, m.price);
+      } else if (last && m.marketTime >= last.t + 60) {
+        const t = Math.floor(m.marketTime / 60) * 60;
+        if (t - last.t <= 300) {
+          bars.push({
+            t,
+            o: last.c,
+            h: Math.max(last.c, m.price),
+            l: Math.min(last.c, m.price),
+            c: m.price,
+            v: null,
+          });
+        }
+      }
+    }
+    return bars;
+  }, [detail, m.price, m.marketTime]);
+  const hasMinute = minuteBars.length >= 10;
+  const effTimeframe: Timeframe = hasMinute ? timeframe : "15m";
+
+  const chartCandles = useMemo(() => {
+    if (effTimeframe === "1m") return minuteBars;
+    if (effTimeframe === "5m") return aggregateBars(minuteBars, 5);
+    return candles.slice(-96);
+  }, [effTimeframe, minuteBars, candles]);
+  const chartSpanSec =
+    effTimeframe === "1m" ? 60 : effTimeframe === "5m" ? 300 : 900;
+  const defaultCount =
+    effTimeframe === "1m" ? 60 : effTimeframe === "5m" ? 48 : 64;
+
+  // --- Markers + crossings, reconstructed from real history ---------------
+  // LEANING: the direction the lean pointed in the window's first
+  // minute, recomputed from the prior closed candles, the first
+  // minute's forming candle, and Kalshi's Yes movement over that
+  // minute. LOCKED: the hard call as of the 10-minute mark,
+  // recomputed the same way the shared recorder snapshots it. Both
+  // are omitted when the history to reconstruct them is missing.
+  const { markers, crosses, lockedDir, yesAtLock } = useMemo(() => {
+    const prior = candles.filter((c) => c.t < windowStart);
+    const chance = detail?.chance ?? [];
+    const yesStart = chance[0]?.yesOpen ?? chance[0]?.yes ?? null;
+    const signalAt = (endTs: number) => {
+      const pts = chance.filter((p) => p.t <= endTs);
+      const lastPt = pts[pts.length - 1];
+      if (!lastPt || yesStart == null) return null;
+      const yesChange = lastPt.yes - yesStart;
+      return {
+        yesPrice: lastPt.yes,
+        yesStart,
+        yesChange,
+        yesTrend: (yesChange >= 1
+          ? "up"
+          : yesChange <= -1
+            ? "down"
+            : "flat") as "up" | "down" | "flat",
+      };
+    };
+    const formingAt = (minutes: number) => {
+      const bars = minuteBars.filter(
+        (b) => b.t >= windowStart && b.t < windowStart + minutes * 60,
+      );
+      const first = bars[0];
+      const last = bars[bars.length - 1];
+      if (!first || !last) return null;
+      return {
+        candle: {
+          t: windowStart,
+          o: target ?? first.o,
+          h: Math.max(...bars.map((b) => b.h)),
+          l: Math.min(...bars.map((b) => b.l)),
+          c: last.c,
+          v: null,
+        },
+        first,
+        last,
+        count: bars.length,
+      };
+    };
+
+    const marks: ChartMarker[] = [];
+    let locked: "up" | "down" | null = null;
+    let yesLock: number | null = null;
+
+    if (!paused && prior.length >= 30 && elapsed >= 60) {
+      const f = formingAt(1);
+      if (f) {
+        const lean = analyze(
+          [...prior.slice(-119), f.candle],
+          signalAt(windowStart + 60),
+        );
+        if (lean.ready && lean.direction !== "flat") {
+          marks.push({
+            t: windowStart,
+            dir: lean.direction,
+            label: "LEANING",
+            price: f.first.o,
+          });
+        }
+      }
+    }
+    if (!paused && prior.length >= 30 && elapsed >= HARD_CALL_ELAPSED_SEC) {
+      const f = formingAt(10);
+      if (f && f.count >= 4) {
+        const sig = signalAt(windowStart + HARD_CALL_ELAPSED_SEC);
+        const call = analyze([...prior.slice(-119), f.candle], sig);
+        if (call.ready && call.direction !== "flat") {
+          locked = call.direction;
+          yesLock = sig?.yesPrice ?? null;
+          marks.push({
+            t: windowStart + HARD_CALL_ELAPSED_SEC,
+            dir: call.direction,
+            label: "LOCKED",
+            price: f.last.c,
+          });
+        }
+      }
+    }
+
+    const cross: CrossMark[] = [];
+    if (strike != null) {
+      const winBars = minuteBars.filter((b) => b.t >= windowStart);
+      let prevSide: number | null = null;
+      for (const b of winBars) {
+        const side = Math.sign(b.c - strike);
+        if (side !== 0) {
+          if (prevSide != null && side !== prevSide) {
+            cross.push({ t: b.t + 60, dir: side > 0 ? "up" : "down" });
+          }
+          prevSide = side;
+        }
+      }
+    }
+    return {
+      markers: marks,
+      crosses: cross,
+      lockedDir: locked,
+      yesAtLock: yesLock,
+    };
+  }, [candles, detail, minuteBars, windowStart, elapsed, paused, strike, target]);
+
+  const lastCross = crosses[crosses.length - 1] ?? null;
+  const prevCandle = candles.filter((c) => c.t < windowStart).slice(-1)[0];
+  const prevResult = prevCandle
+    ? {
+        label: fmtClock(prevCandle.t),
+        dir: (prevCandle.c >= prevCandle.o ? "up" : "down") as
+          | "up"
+          | "down",
+      }
+    : null;
+
+  // --- Indicators over the displayed timeframe ----------------------------
+  const ind = useMemo(() => {
+    const closes = chartCandles.map((c) => c.c);
+    return {
+      emaFast: emaSeries(closes, 9),
+      emaSlow: emaSeries(closes, 21),
+      bb: bollinger(closes),
+      st: superTrend(chartCandles),
+      rsi: rsiSeries(closes),
+      macd: macdSeries(closes),
+      stoch: stochastic(chartCandles),
+      squeeze: squeezeMomentum(chartCandles),
+      wt: waveTrend(chartCandles),
+    };
+  }, [chartCandles]);
+  const lastIdx = chartCandles.length - 1;
+  const lastChart = chartCandles[lastIdx];
+
+  const seriesPoints = (s: (number | null)[]) =>
+    chartCandles.flatMap((c, i) => {
+      const v = s[i];
+      return v == null ? [] : [{ t: c.t, v }];
+    });
+  const smallFmt = (v: number) =>
+    Math.abs(v) >= 100
+      ? v.toFixed(0)
+      : Math.abs(v) >= 1
+        ? v.toFixed(2)
+        : v.toFixed(4);
+
+  const panels = useMemo(() => {
+    const out: ChartPanel[] = [];
+    const chance = detail?.chance ?? [];
+    // Kalshi volume, bucketed to the chart timeframe. Total contracts
+    // per bucket; colored by whether the chance of Up rose or fell.
+    if (chance.length > 0) {
+      const buckets = new Map<
+        number,
+        { vol: number; firstYes: number; lastYes: number }
+      >();
+      for (const p of chance) {
+        const t = Math.floor((p.t - 60) / chartSpanSec) * chartSpanSec;
+        const b = buckets.get(t) ?? {
+          vol: 0,
+          firstYes: p.yesOpen ?? p.yes,
+          lastYes: p.yes,
+        };
+        b.vol += p.vol ?? 0;
+        b.lastYes = p.yes;
+        buckets.set(t, b);
+      }
+      const totalVol = chance.reduce((s, p) => s + (p.vol ?? 0), 0);
+      out.push({
+        id: "kalshi-vol",
+        title: "Kalshi vol",
+        headerRight: `${Math.round(totalVol).toLocaleString("en-US")} contracts this window`,
+        bars: {
+          defaultColor: "#5ea8ff",
+          points: [...buckets.entries()].map(([t, b]) => ({
+            t,
+            v: b.vol,
+            color: b.lastYes >= b.firstYes ? "#22c55e" : "#ef4444",
+          })),
+        },
+        fmt: (v) =>
+          v >= 1000 ? `${Math.round(v / 1000)}k` : `${Math.round(v)}`,
+      });
+    }
+    if (toggles.rsi) {
+      const cur = ind.rsi[lastIdx];
+      out.push({
+        id: "rsi",
+        title: "RSI 14 · push score",
+        headerRight: cur != null ? cur.toFixed(0) : undefined,
+        lines: [{ points: seriesPoints(ind.rsi), color: "#a78bfa" }],
+        hlines: [
+          { y: 70, label: "70" },
+          { y: 30, label: "30" },
+        ],
+        yDomain: [0, 100],
+        fmt: (v) => v.toFixed(0),
+      });
+    }
+    if (toggles.macd) {
+      const cur = ind.macd.hist[lastIdx];
+      out.push({
+        id: "macd",
+        title: "MACD · push",
+        headerRight: cur != null ? smallFmt(cur) : undefined,
+        bars: {
+          defaultColor: "#22c55e",
+          points: chartCandles.flatMap((c, i) => {
+            const v = ind.macd.hist[i];
+            return v == null
+              ? []
+              : [{ t: c.t, v, color: v >= 0 ? "#22c55e" : "#ef4444" }];
+          }),
+        },
+        lines: [
+          { points: seriesPoints(ind.macd.macd), color: "#5ea8ff", width: 1.2 },
+          { points: seriesPoints(ind.macd.signal), color: "#f5b83d", width: 1.2 },
+        ],
+        hlines: [{ y: 0 }],
+        fmt: smallFmt,
+      });
+    }
+    if (toggles.stochastic) {
+      const cur = ind.stoch.k[lastIdx];
+      out.push({
+        id: "stochastic",
+        title: "Stochastic · push",
+        headerRight: cur != null ? cur.toFixed(0) : undefined,
+        lines: [
+          { points: seriesPoints(ind.stoch.k), color: "#5ea8ff", width: 1.3 },
+          { points: seriesPoints(ind.stoch.d), color: "#f5b83d", width: 1.3 },
+        ],
+        hlines: [
+          { y: 80, label: "80" },
+          { y: 20, label: "20" },
+        ],
+        yDomain: [0, 100],
+        fmt: (v) => v.toFixed(0),
+      });
+    }
+    if (toggles.squeeze) {
+      const on = ind.squeeze.squeezeOn[lastIdx];
+      out.push({
+        id: "squeeze",
+        title: "Squeeze Momentum · breakout",
+        headerRight:
+          on == null ? undefined : on ? "squeeze ON — coiled" : "squeeze off",
+        bars: {
+          defaultColor: "#22c55e",
+          points: chartCandles.flatMap((c, i) => {
+            const v = ind.squeeze.momentum[i];
+            return v == null
+              ? []
+              : [{ t: c.t, v, color: v >= 0 ? "#22c55e" : "#ef4444" }];
+          }),
+        },
+        hlines: [{ y: 0 }],
+        fmt: smallFmt,
+      });
+    }
+    if (toggles.waveTrend) {
+      const cur = ind.wt.wt1[lastIdx];
+      out.push({
+        id: "wavetrend",
+        title: "WaveTrend · push",
+        headerRight: cur != null ? cur.toFixed(0) : undefined,
+        lines: [
+          { points: seriesPoints(ind.wt.wt1), color: "#2dd4bf", width: 1.3 },
+          { points: seriesPoints(ind.wt.wt2), color: "#f5b83d", width: 1.1 },
+        ],
+        hlines: [
+          { y: 60, label: "60" },
+          { y: -60, label: "-60" },
+        ],
+        fmt: (v) => v.toFixed(0),
+      });
+    }
+    if (toggles.chance && chance.length > 0) {
+      const pts = chance.map((p) => ({ t: p.t, v: p.yes }));
+      if (m.kalshi?.yesPrice != null) {
+        pts.push({ t: nowSec, v: m.kalshi.yesPrice });
+      }
+      const cur = pts[pts.length - 1]?.v;
+      out.push({
+        id: "chance",
+        title: "Kalshi chance of Up",
+        headerRight: cur != null ? `${Math.round(cur)}%` : undefined,
+        lines: [{ points: pts, color: "#22c55e", width: 1.6 }],
+        hlines: [{ y: 50, label: "50%" }],
+        fmt: (v) => `${v.toFixed(0)}%`,
+      });
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detail, toggles, ind, chartCandles, chartSpanSec, lastIdx, m.kalshi, nowSec]);
+
+  // --- Plain sentence + track record --------------------------------------
+  const leanPct = leanDisplayPct(a, nowSec);
+  const distTxt =
+    dist != null
+      ? `$${fmtPrice(m.symbol, Math.abs(dist))} ${dist >= 0 ? "above" : "below"} the ${strikeWord}`
+      : null;
+  const kalshiClause = !a.ready
+    ? ""
+    : a.kalshiDirection == null
+      ? m.kalshi?.yesPrice != null
+        ? " Kalshi's Yes price hasn't moved yet, so this is from the price chart."
+        : " There's no live Kalshi price right now, so this is from the price chart."
+      : a.kalshiAgrees
+        ? " Kalshi's money is moving the same way."
+        : " Kalshi's money is moving the other way — and the call follows Kalshi.";
+  const weakCaution =
+    a.ready && a.strengthLabel === "Weak"
+      ? " This one is close to a coin flip — treat it gently."
+      : "";
+  const plainSentence = paused
+    ? `${m.name} is paused — the market is closed right now, so there's no lean. It wakes up on its own when trading starts again.`
+    : !a.ready
+      ? `Still gathering candles for ${m.name} — the read firms up after about 30 candles.`
+      : hardIn != null
+        ? `Leaning ${effDir === "up" ? "UP" : "DOWN"}, ${leanPct}%.${distTxt && closesIn != null ? ` Price is ${distTxt} with ${fmtCountdown(closesIn)} left.` : ""}${kalshiClause}${weakCaution}`
+        : `The call is ${effDir === "up" ? "UP" : "DOWN"} — ${a.confidence}% sure, ${a.strengthLabel}.${distTxt && closesIn != null ? ` Price is ${distTxt} with ${fmtCountdown(closesIn)} left.` : ""}${kalshiClause}${weakCaution}`;
+
+  const trackRecord = useMemo(() => {
+    if (!a.ready) return null;
+    const bucket = a.strengthLabel as StrengthBucket;
+    const pctOf = (right: number, total: number) =>
+      Math.round((right / total) * 100);
+    const perMarketBucket =
+      shared?.perMarketAccuracy?.[m.symbol]?.[bucket] ?? null;
+    if (perMarketBucket && perMarketBucket.total >= 10) {
+      return `${bucket} calls on ${m.name} have been right ${pctOf(perMarketBucket.right, perMarketBucket.total)}% of the time (${perMarketBucket.right} of ${perMarketBucket.total} finished windows, from all devices).`;
+    }
+    const bucketAll = shared?.accuracy?.[bucket] ?? null;
+    if (bucketAll && bucketAll.total >= 10) {
+      return `${bucket} calls across all markets have been right ${pctOf(bucketAll.right, bucketAll.total)}% of the time (${bucketAll.right} of ${bucketAll.total} finished windows, from all devices).`;
+    }
+    const pm = shared?.perMarket?.[m.symbol] ?? null;
+    if (pm && pm.total >= 10) {
+      return `Calls on ${m.name} have held to the end ${pm.held} times out of ${pm.total} finished windows (from all devices).`;
+    }
+    const local = accuracyByConfidence(learning, bucket);
+    if (local.total >= 10) {
+      return `${bucket} calls on this device have been right ${pctOf(local.right, local.total)}% of the time (${local.right} of ${local.total} finished windows).`;
+    }
+    const seen = shared?.total ?? learning.outcomes.length;
+    return seen > 0
+      ? `Still learning — ${seen} finished window${seen === 1 ? "" : "s"} recorded so far. The track record shows here once there are enough to mean something.`
+      : "Still learning — no finished windows recorded yet. The track record shows here as windows close.";
+  }, [a.ready, a.strengthLabel, shared, learning, m.symbol, m.name]);
+
+  // --- Stability ------------------------------------------------------------
+  const stability =
+    hardIn != null || paused || !a.ready
+      ? null
+      : Math.max(
+          2,
+          Math.min(
+            98,
+            Math.round(
+              (100 - a.flipRisk) * 0.75 +
+                Math.min(20, ((elapsed - HARD_CALL_ELAPSED_SEC) / 60) * 4) -
+                (lockedDir != null && effDir !== lockedDir ? 25 : 0),
+            ),
+          ),
+        );
+
+  // --- Past cycles ------------------------------------------------------------
+  const pastCycles = useMemo<PastCycle[]>(() => {
+    const recentMap = new Map(
+      (shared?.recent?.[m.symbol] ?? []).map((r) => [r.w, r]),
+    );
+    const localMap = new Map(
+      learning.outcomes
+        .filter((o) => o.s === m.symbol)
+        .map((o) => [o.w, o]),
+    );
+    return candles
+      .filter((c) => c.t < windowStart && c.c !== c.o)
+      .slice(-10)
+      .reverse()
+      .map((c) => {
+        const rec = recentMap.get(c.t) ?? localMap.get(c.t) ?? null;
+        return {
+          w: c.t,
+          start: c.o,
+          end: c.c,
+          result: (c.c > c.o ? "up" : "down") as "up" | "down",
+          call: rec ? rec.first : null,
+          held: rec ? rec.first === rec.final : null,
+          right: rec ? rec.first === rec.out : null,
+        };
+      });
+  }, [candles, windowStart, shared, learning, m.symbol]);
+
+  const yesNow = m.kalshi?.yesPrice ?? detail?.kalshi?.yesPrice ?? null;
+  const callSub =
+    hardIn != null
+      ? paused
+        ? "no lean while the market is closed"
+        : `hard call in ${fmtCountdown(hardIn)}`
+      : yesAtLock != null && yesNow != null
+        ? `Yes was ${fmtCents(yesAtLock)} when the call locked · ${fmtCents(yesNow)} now`
+        : yesNow != null
+          ? `Yes ticket ${fmtCents(yesNow)} now`
+          : undefined;
+
+  const eventParts: string[] = [];
+  if (!paused && a.ready) {
+    if (hardIn == null) {
+      const dir = lockedDir ?? effDir;
+      eventParts.push(
+        `Locked ${dir === "up" ? "Up" : "Down"} ${fmtAgoClock(windowStart + HARD_CALL_ELAPSED_SEC, nowSec)}`,
+      );
+    } else {
+      eventParts.push(`Leaning ${effDir === "up" ? "Up" : "Down"}`);
+    }
+  }
+  if (lastCross) {
+    eventParts.push(
+      `Crossed ${strikeWord} ${lastCross.dir === "up" ? "↑" : "↓"} ${fmtAgoClock(lastCross.t, nowSec)}`,
+    );
+  }
+
+  const ohlcLine = lastChart
+    ? `${m.code} · ${effTimeframe}  O ${fmtPrice(m.symbol, lastChart.o)}  H ${fmtPrice(m.symbol, lastChart.h)}  L ${fmtPrice(m.symbol, lastChart.l)}  C ${fmtPrice(m.symbol, lastChart.c)}  ${fmtSigned(m.symbol, lastChart.c - lastChart.o)}`
+    : null;
+  const indLineParts: string[] = [];
+  if (toggles.ema && ind.emaFast[lastIdx] != null) {
+    indLineParts.push(
+      `EMA 9 ${fmtPrice(m.symbol, ind.emaFast[lastIdx] ?? null)} · EMA 21 ${fmtPrice(m.symbol, ind.emaSlow[lastIdx] ?? null)}`,
+    );
+  }
+  if (toggles.bb && ind.bb.upper[lastIdx] != null) {
+    indLineParts.push(
+      `Bollinger top ${fmtPrice(m.symbol, ind.bb.upper[lastIdx] ?? null)} · bottom ${fmtPrice(m.symbol, ind.bb.lower[lastIdx] ?? null)}`,
+    );
+  }
+  if (toggles.superTrend && ind.st.line[lastIdx] != null) {
+    indLineParts.push(
+      `SuperTrend ${fmtPrice(m.symbol, ind.st.line[lastIdx] ?? null)} (${ind.st.up[lastIdx] ? "uptrend" : "downtrend"})`,
+    );
+  }
 
   return (
     <div className="pb-8">
-      <button
-        type="button"
-        onClick={onBack}
-        aria-label="Back to all markets"
-        className="mb-3 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm font-semibold text-[var(--text)]"
+      {/* Sticky answer bar: the call, time left, distance — always visible */}
+      <div
+        className="sticky top-0 z-20 -mx-3 px-3 py-2 sm:-mx-4 sm:px-4"
+        style={{
+          background:
+            "color-mix(in srgb, var(--bg) 88%, transparent)",
+          backdropFilter: "blur(8px)",
+          borderBottom: "1px solid var(--border)",
+        }}
       >
-        <ArrowLeft size={16} aria-hidden /> All markets
-      </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onBack}
+            aria-label="Back to all markets"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm font-semibold text-[var(--text)]"
+          >
+            <ArrowLeft size={16} aria-hidden />
+            <span className="hidden min-[480px]:inline">All markets</span>
+          </button>
+          <span className="font-mono text-sm font-bold text-[var(--text)]">
+            {m.code}
+          </span>
+          {paused ? (
+            <span className="font-mono text-sm font-bold text-[var(--dim)]">
+              PAUSED
+            </span>
+          ) : a.ready ? (
+            <span
+              className="font-mono text-sm font-bold"
+              style={{ color: dirColor(effDir) }}
+            >
+              {hardIn != null
+                ? `${leanPct}% ${effDir === "up" ? "UP" : "DOWN"}`
+                : `CALL: ${effDir === "up" ? "UP" : "DOWN"}`}
+            </span>
+          ) : null}
+          <span className="ml-auto flex items-center gap-3 font-mono text-sm text-[var(--dim)]">
+            {dist != null && !paused && (
+              <span
+                className="font-semibold"
+                style={{ color: dist >= 0 ? UP : DOWN }}
+              >
+                {fmtSigned(m.symbol, dist)}
+              </span>
+            )}
+            {closesIn != null && (
+              <span className="font-bold text-[var(--text)]">
+                {fmtCountdown(closesIn)} left
+              </span>
+            )}
+          </span>
+        </div>
+      </div>
 
-      <div className="flex items-center gap-2.5">
+      <div className="mt-3 flex items-center gap-2.5">
         <MarketTile code={m.code} accent={m.accent} size={46} />
         <h2 className="min-w-0 flex-1 text-xl font-bold text-[var(--text)]">
           {m.name} 15 min{" "}
@@ -1118,58 +1789,29 @@ function MarketDetail({
         </h2>
         <FeedChip m={m} />
       </div>
-
-      <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <span className="font-mono text-4xl font-bold text-[var(--text)]">
+      <div className="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <span className="font-mono text-3xl font-bold text-[var(--text)]">
           ${fmtPrice(m.symbol, m.price)}
         </span>
         <span
-          className="font-mono text-base font-semibold"
+          className="font-mono text-sm font-semibold"
           style={{ color: dayUp ? UP : DOWN }}
         >
           {fmtPct(m.dayChangePct)} today
         </span>
-        {closesIn != null ? (
-          <span className="font-mono text-xs text-[var(--dim)]">
-            this 15 minutes ends in {fmtCountdown(closesIn)}
-          </span>
-        ) : (
+        {paused && (
           <span className="font-mono text-xs text-[var(--warn)]">
-            feed paused · last trade {fmtTimeSec(m.marketTime)} · next 15
-            minutes starts {fmtTime((Math.floor(nowSec / 900) + 1) * 900)}
+            last trade {fmtTimeSec(m.marketTime)}
           </span>
         )}
       </div>
-      <p className="mt-1 text-sm text-[var(--dim)]">
-        This is the price right now. It updates every 10 seconds. The
-        "today" number is how much it moved since yesterday's close.
-      </p>
 
-      <div className="mt-2 flex flex-wrap items-baseline gap-x-2 font-mono text-sm text-[var(--dim)]">
-        <span>
-          Target (the price when this 15 minutes started){" "}
-          <span className="font-semibold text-[var(--text)]">
-            ${fmtPrice(m.symbol, target)}
-          </span>
-        </span>
-        {move != null && (
-          <span
-            className="inline-flex items-center gap-1 font-semibold"
-            style={{ color: move >= 0 ? UP : DOWN }}
-          >
-            {move >= 0 ? (
-              <ArrowUp size={13} aria-hidden />
-            ) : (
-              <ArrowDown size={13} aria-hidden />
-            )}
-            {fmtSigned(m.symbol, move)} vs target
-          </span>
-        )}
-      </div>
-      <p className="mt-1 text-sm text-[var(--dim)]">
-        If the price ends this 15 minutes above the target, UP wins.
-        Below it, DOWN wins.
+      <p className="mt-3 text-base font-medium leading-relaxed text-[var(--text)]">
+        {plainSentence}
       </p>
+      {trackRecord && (
+        <p className="mt-1 text-sm text-[var(--dim)]">{trackRecord}</p>
+      )}
 
       {m.stale && (
         <p className="mt-2 rounded-lg border border-[var(--warn)] px-3 py-2 text-sm text-[var(--warn)]">
@@ -1179,49 +1821,234 @@ function MarketDetail({
       )}
 
       <div className="mt-3">
-        <CallArea a={a} big display={display} hold={hold} />
-      </div>
-      <div className="mt-2">
-        {m.kalshi?.yesPrice != null ? (
-          <>
-            <KalshiPills k={m.kalshi} />
-            <p className="mt-1 text-sm text-[var(--dim)]">
-              These are Kalshi's odds. Green is the chance this 15
-              minutes ends UP, red is the chance it ends DOWN.
-            </p>
-          </>
-        ) : (
-          <>
-            <PctPills a={a} favor={display?.direction ?? null} />
-            <p className="mt-1 text-sm text-[var(--dim)]">
-              Kalshi has no live price right now, so these odds are our
-              best guess from the price chart. Green is the chance this
-              15 minutes ends UP, red is the chance it ends DOWN.
-            </p>
-          </>
-        )}
+        <CallArea
+          a={a}
+          big
+          display={display}
+          hold={hold}
+          marketTime={m.marketTime}
+        />
       </div>
 
-      <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-2">
-        <CandleChart
-          symbol={m.symbol}
-          candles={candles.slice(-96)}
-          height={560}
-          showVolume
-          showEma
-          showTimeAxis
-          interactive
-        />
-        <div className="flex gap-4 px-2 pb-1 font-mono text-xs text-[var(--dim)]">
-          <span>
-            <span style={{ color: WARN }}>—</span> fast trend line
-          </span>
-          <span>
-            <span style={{ color: "#5ea8ff" }}>—</span> slow trend line
-          </span>
-          <span>15-minute candles</span>
+      {/* Chart */}
+      <section
+        aria-label="Live chart"
+        className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-2"
+      >
+        <div className="flex flex-wrap items-center gap-2 px-1 pb-2 pt-1">
+          <h3 className="mr-1 font-mono text-base font-bold tracking-wide text-[var(--text)]">
+            LIVE CHART
+          </h3>
+          <div
+            className="flex rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5"
+            role="tablist"
+            aria-label="Chart timeframe"
+          >
+            {(["1m", "5m", "15m"] as Timeframe[]).map((tf) => {
+              const disabled = tf !== "15m" && !hasMinute;
+              const active = effTimeframe === tf;
+              return (
+                <button
+                  key={tf}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  disabled={disabled}
+                  aria-label={`${tf} candles${disabled ? " — not available right now" : ""}`}
+                  onClick={() => setTimeframe(tf)}
+                  className="rounded-md px-3 py-1.5 font-mono text-sm font-bold disabled:opacity-35"
+                  style={
+                    active
+                      ? { background: "var(--surface)", color: "var(--text)" }
+                      : { color: "var(--dim)" }
+                  }
+                >
+                  {tf}
+                </button>
+              );
+            })}
+          </div>
+          <IndicatorsMenu toggles={toggles} onChange={handleToggles} />
         </div>
-      </div>
+        {eventParts.length > 0 && (
+          <p className="flex flex-wrap gap-x-4 gap-y-0.5 px-2 pb-1.5 font-mono text-xs text-[var(--dim)]">
+            {eventParts.map((p, i) => (
+              <span key={i} className="inline-flex items-center gap-1.5">
+                <span
+                  aria-hidden
+                  className="inline-block h-2 w-2 rounded-full"
+                  style={{
+                    background:
+                      i === 0
+                        ? dirColor(effDir)
+                        : "var(--warn)",
+                  }}
+                />
+                {p}
+              </span>
+            ))}
+          </p>
+        )}
+        {ohlcLine && (
+          <p className="px-2 pb-1 font-mono text-xs text-[var(--dim)]">
+            {ohlcLine}
+            {indLineParts.length > 0 && (
+              <>
+                <br />
+                {indLineParts.join("  ·  ")}
+              </>
+            )}
+          </p>
+        )}
+        <DetailChart
+          key={`${m.symbol}-${effTimeframe}`}
+          symbol={m.symbol}
+          candles={chartCandles}
+          timeframeLabel={effTimeframe}
+          defaultCount={defaultCount}
+          ema={
+            toggles.ema
+              ? { fast: ind.emaFast, slow: ind.emaSlow }
+              : null
+          }
+          bb={toggles.bb ? ind.bb : null}
+          superTrend={toggles.superTrend ? ind.st : null}
+          strike={paused ? null : strike}
+          livePrice={paused ? null : m.price}
+          countdownSec={closesIn}
+          distanceLabel={
+            !paused && dist != null ? fmtSigned(m.symbol, dist) : null
+          }
+          markers={markers}
+          crosses={crosses}
+          windowStart={paused ? null : windowStart}
+          prevResult={prevResult}
+          panels={panels}
+        />
+        <div className="flex flex-wrap gap-x-4 gap-y-1 px-2 pb-1 font-mono text-xs text-[var(--dim)]">
+          {toggles.ema && (
+            <>
+              <span>
+                <span style={{ color: WARN }}>—</span> EMA 9 (fast trend)
+              </span>
+              <span>
+                <span style={{ color: "#5ea8ff" }}>—</span> EMA 21 (slow
+                trend)
+              </span>
+            </>
+          )}
+          {toggles.bb && (
+            <span>
+              <span style={{ color: "#5ea8ff" }}>—</span> Bollinger Bands
+              (how stretched)
+            </span>
+          )}
+          {toggles.superTrend && (
+            <span>
+              <span style={{ color: "#a78bfa" }}>- -</span> SuperTrend
+            </span>
+          )}
+          {!paused && strike != null && (
+            <span>
+              <span style={{ color: WARN }}>- -</span> {strikeWord}{" "}
+              ${fmtPrice(m.symbol, strike)} · ◆ = price crossed it
+            </span>
+          )}
+          <span>{effTimeframe} candles</span>
+        </div>
+        {detail?.minuteError && (
+          <p className="px-2 pb-1 text-xs text-[var(--warn)]">
+            {detail.minuteError}
+          </p>
+        )}
+        {detailQuery.isError && (
+          <p className="px-2 pb-1 text-xs text-[var(--warn)]">
+            The detail feed (1-minute bars, order book) did not answer —
+            showing the 15-minute chart. It retries on its own.
+          </p>
+        )}
+      </section>
+
+      {/* Summary line */}
+      {!paused && (
+        <div className="mt-3 px-1">
+          {yesNow != null ? (
+            <p className="text-base text-[var(--text)]">
+              Kalshi chance{" "}
+              <span className="font-bold" style={{ color: UP }}>
+                Up {Math.round(yesNow)}%
+              </span>{" "}
+              ·{" "}
+              <span className="font-bold" style={{ color: DOWN }}>
+                Down {100 - Math.round(yesNow)}%
+              </span>
+            </p>
+          ) : (
+            <p className="text-base text-[var(--dim)]">
+              No live Kalshi odds right now.
+            </p>
+          )}
+          {m.price != null && dist != null && closesIn != null && (
+            <p className="mt-0.5 font-mono text-sm text-[var(--dim)]">
+              ${fmtPrice(m.symbol, m.price)} ·{" "}
+              <span
+                className="font-bold"
+                style={{ color: dist >= 0 ? UP : DOWN }}
+              >
+                {dist >= 0 ? "▲" : "▼"} $
+                {fmtPrice(m.symbol, Math.abs(dist))}{" "}
+                {dist >= 0 ? "above" : "below"} {strikeWord}
+              </span>{" "}
+              · {fmtCountdown(closesIn)} left
+            </p>
+          )}
+          {m.price != null && dist != null && closesIn != null && (
+            <p className="mt-1 text-sm text-[var(--text)]">
+              {dist === 0
+                ? `Price is right on the ${strikeWord} — the next move decides it.`
+                : `Price would have to ${dist > 0 ? "fall" : "rise"} ${((Math.abs(dist) / m.price) * 100).toFixed(2)}% in the next ${fmtCountdown(closesIn)} to flip this.`}
+            </p>
+          )}
+          {(detail?.chance.length ?? 0) > 0 && (
+            <p className="mt-1 text-xs text-[var(--dim)]">
+              The volume bars under the chart are total Kalshi
+              contracts traded each minute. Kalshi doesn't publish how
+              much of each minute was Up vs Down in one number, so the
+              bars are colored by whether Kalshi's chance of Up rose
+              (green) or fell (red) that minute.
+            </p>
+          )}
+        </div>
+      )}
+
+      <KalshiBookPanel
+        book={detail?.book ?? null}
+        error={detail?.bookError ?? detail?.kalshiError ?? null}
+      />
+
+      <PastCyclesPanel symbol={m.symbol} cycles={pastCycles} />
+
+      <StabilityPanel score={stability} lockedDir={lockedDir ?? effDir} />
+
+      <BigCards
+        symbol={m.symbol}
+        strike={strike}
+        strikeIsKalshi={strikeIsKalshi}
+        livePrice={m.price}
+        paused={paused}
+        closesInSec={closesIn}
+        callLabel={
+          paused
+            ? "PAUSED"
+            : !a.ready
+              ? "—"
+              : hardIn != null
+                ? `${leanPct}% ${effDir === "up" ? "UP" : "DOWN"}`
+                : `CALL: ${effDir === "up" ? "UP" : "DOWN"}`
+        }
+        callColor={paused || !a.ready ? "var(--dim)" : dirColor(effDir)}
+        callSub={callSub}
+      />
 
       <KalshiPanel m={m} a={a} />
 
@@ -1230,15 +2057,16 @@ function MarketDetail({
         className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4"
       >
         <h3 className="flex items-center gap-2 text-base font-bold text-[var(--text)]">
-          <Activity size={17} aria-hidden /> Why the call is{" "}
+          <Activity size={17} aria-hidden />{" "}
+          {hardIn != null ? "Why it's leaning" : "Why the call is"}{" "}
           {a.ready ? (effDir === "up" ? "UP" : "DOWN") : "coming"}
         </h3>
-        {a.ready && waitSec != null && (
+        {a.ready && hardIn != null && !paused && (
           <p className="mt-2 text-sm text-[var(--dim)]">
-            No call yet — the call is made at five minutes into the 15
-            minutes, so the market has time to pick a direction first.
-            Call in {fmtCountdown(waitSec)}. The clues below are what it
-            will be made from.
+            No hard call yet — for the first 10 minutes you get a
+            probability lean instead. The hard call comes 5 minutes
+            before this 15 minutes ends, in {fmtCountdown(hardIn)}.
+            The clues below are what the lean is made from.
           </p>
         )}
         {a.ready && a.kalshiDirection != null && (
@@ -1285,9 +2113,7 @@ function MarketDetail({
           <StatCell
             label="Last hour"
             value={a.momentum1hPct != null ? fmtPct(a.momentum1hPct) : "—"}
-            color={
-              (a.momentum1hPct ?? 0) >= 0 ? UP : DOWN
-            }
+            color={(a.momentum1hPct ?? 0) >= 0 ? UP : DOWN}
             hint="How much the price moved in the last hour (4 candles)."
           />
           <StatCell
@@ -1343,7 +2169,12 @@ function MarketDetail({
           <Repeat size={17} aria-hidden /> Could the call flip?
         </h3>
         <div className="mt-3 flex items-baseline justify-between">
-          <span className="font-mono text-2xl font-bold" style={{ color: a.flipRisk >= 65 ? DOWN : a.flipRisk >= 40 ? WARN : UP }}>
+          <span
+            className="font-mono text-2xl font-bold"
+            style={{
+              color: a.flipRisk >= 65 ? DOWN : a.flipRisk >= 40 ? WARN : UP,
+            }}
+          >
             {a.flipRisk}%
           </span>
           <span className="text-sm font-semibold text-[var(--text)]">
@@ -1385,31 +2216,26 @@ function MarketDetail({
           ) : learning.outcomes.length === 0 ? (
             <p className="mt-1 text-sm text-[var(--dim)]">
               No finished calls yet on this device — come back after a
-              few 15-minute windows close and the app will start keeping
-              score.
+              few 15-minute windows close and the app will start
+              keeping score.
             </p>
           ) : (
-            (["Strong", "Medium", "Weak"] as StrengthBucket[]).map(
-              (b) => {
-                const s = accuracyByConfidence(learning, b);
-                if (s.total === 0) return null;
-                return (
-                  <p
-                    key={b}
-                    className="mt-1 text-sm text-[var(--dim)]"
-                  >
-                    {s.total >= 3
-                      ? `${b} calls have been right ${s.right} out of ${s.total} times.`
-                      : `${b} calls: not enough yet — ${s.total} finished so far.`}
-                  </p>
-                );
-              },
-            )
+            (["Strong", "Medium", "Weak"] as StrengthBucket[]).map((b) => {
+              const s = accuracyByConfidence(learning, b);
+              if (s.total === 0) return null;
+              return (
+                <p key={b} className="mt-1 text-sm text-[var(--dim)]">
+                  {s.total >= 3
+                    ? `${b} calls have been right ${s.right} out of ${s.total} times.`
+                    : `${b} calls: not enough yet — ${s.total} finished so far.`}
+                </p>
+              );
+            })
           )}
         </div>
       </section>
 
-      {waitSec == null && a.underlyingDirection === "down" && (
+      {hardIn == null && !paused && a.underlyingDirection === "down" && (
         <section
           aria-label="Bounce watch"
           className="mt-4 rounded-[var(--radius)] border bg-[var(--surface)] p-4"
@@ -1421,13 +2247,20 @@ function MarketDetail({
           }}
         >
           <h3 className="flex items-center gap-2 text-base font-bold text-[var(--text)]">
-            <TrendingUp size={17} aria-hidden /> It is falling — could it
-            bounce back up?
+            <TrendingUp size={17} aria-hidden /> It is falling — could
+            it bounce back up?
           </h3>
           <div className="mt-3 flex items-baseline justify-between">
             <span
               className="font-mono text-2xl font-bold"
-              style={{ color: a.bounceScore >= 50 ? UP : a.bounceScore >= 30 ? WARN : DOWN }}
+              style={{
+                color:
+                  a.bounceScore >= 50
+                    ? UP
+                    : a.bounceScore >= 30
+                      ? WARN
+                      : DOWN,
+              }}
             >
               {a.bounceScore}%
             </span>
@@ -1438,7 +2271,13 @@ function MarketDetail({
           <div className="mt-1.5">
             <Meter
               value={a.bounceScore}
-              color={a.bounceScore >= 50 ? UP : a.bounceScore >= 30 ? WARN : DOWN}
+              color={
+                a.bounceScore >= 50
+                  ? UP
+                  : a.bounceScore >= 30
+                    ? WARN
+                    : DOWN
+              }
             />
           </div>
           <p className="mt-2 text-sm font-medium text-[var(--text)]">
@@ -1447,9 +2286,9 @@ function MarketDetail({
           {a.support != null && (
             <p className="mt-1 text-sm text-[var(--dim)]">
               Buyers need to hold the floor at $
-              {fmtPrice(m.symbol, a.support)} — the lowest price of the
-              last 5 hours. If a candle closes below it, the bounce idea
-              is off.
+              {fmtPrice(m.symbol, a.support)} — the lowest price of
+              the last 5 hours. If a candle closes below it, the
+              bounce idea is off.
             </p>
           )}
           <div className="mt-3">
@@ -1458,39 +2297,43 @@ function MarketDetail({
         </section>
       )}
 
-      {waitSec == null && a.underlyingDirection === "up" && (
+      {hardIn == null && !paused && a.underlyingDirection === "up" && (
         <section
           aria-label="Pullback watch"
           className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4"
         >
           <h3 className="flex items-center gap-2 text-base font-bold text-[var(--text)]">
-            <TrendingDown size={17} aria-hidden /> What would flip it down?
+            <TrendingDown size={17} aria-hidden /> What would flip it
+            down?
           </h3>
           <p className="mt-2 text-sm text-[var(--text)]">
-            The call stays UP while the warning signs above stay quiet.
-            The first real crack would be one candle (15 minutes) closing
-            below the floor at ${fmtPrice(m.symbol, a.support)} — the
-            lowest price of the last 5 hours — while the fast trend line
-            slips under the slow one. That mix is what flipped past
-            trends in this data.
+            The call stays UP while the warning signs above stay
+            quiet. The first real crack would be one candle (15
+            minutes) closing below the floor at $
+            {fmtPrice(m.symbol, a.support)} — the lowest price of the
+            last 5 hours — while the fast trend line slips under the
+            slow one. That mix is what flipped past trends in this
+            data.
           </p>
         </section>
       )}
 
       <p className="mt-4 font-mono text-xs text-[var(--dim)]">
-        Prices come from Yahoo Finance, in 15-minute candles. Kalshi
-        prices come from Kalshi. Everything refreshes every 10 seconds.
-        The call is made five minutes into each 15 minutes, from
-        Kalshi's Yes price movement and the price trend together — if
-        they disagree, the call follows Kalshi. Last trade{" "}
-        {fmtTimeSec(m.marketTime)} · numbers as of{" "}
-        {m.asOf ? fmtTimeSec(Date.parse(m.asOf) / 1000) : "—"}. This is
-        a reading of the charts, not financial advice.
+        Prices come from Yahoo Finance. Kalshi prices, odds, volume
+        and the order book come from Kalshi. Everything refreshes
+        every 10 seconds. You get a probability lean from the start
+        of each 15 minutes, and the hard call 5 minutes before it
+        ends, from Kalshi's Yes price movement and the price trend
+        together — if they disagree, the call follows Kalshi. The
+        LEANING marker shows which way the lean pointed in the first
+        minute; LOCKED shows the hard call as it stood when it
+        locked. Last trade {fmtTimeSec(m.marketTime)} · numbers as
+        of {m.asOf ? fmtTimeSec(Date.parse(m.asOf) / 1000) : "—"}.
+        This is a reading of the charts, not financial advice.
       </p>
     </div>
   );
 }
-
 type Tab = "all" | "crypto" | "commodity";
 
 /**
@@ -1739,11 +2582,13 @@ export function App() {
               this 15 minutes — the Yes price and 100 minus it —
               refreshing every 10 seconds; when no Kalshi bet is open
               they show our best guess instead and say so. Each card
-              gives one call, UP or DOWN. The call is made five minutes
-              into each 15 minutes, from Kalshi's Yes price movement
-              and the price trend together — if they disagree, the call
-              follows Kalshi. Prices: Yahoo Finance and Kalshi. Calls
-              are a reading of the charts, not financial advice.
+              shows a probability lean from the start of the window —
+              like "68% chance this ends UP" — and one hard call, UP
+              or DOWN, 5 minutes before the window closes. Both come
+              from Kalshi's Yes price movement and the price trend
+              together — if they disagree, the call follows Kalshi.
+              Prices: Yahoo Finance and Kalshi. Calls are a reading of
+              the charts, not financial advice.
             </p>
             <p className="mt-3 text-center font-mono text-xs text-[var(--dim)]">
               Educational tool — not financial advice.

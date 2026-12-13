@@ -71,3 +71,72 @@ export async function fetchMarkets(): Promise<MarketsResponse> {
   }
   return (await res.json()) as MarketsResponse;
 }
+
+// --- Detail view (/api/detail) -------------------------------------------
+// One market's 1-minute bars, live Kalshi contract, per-minute
+// chance-of-Up + total traded volume for the current window, and the
+// live Kalshi order book. Fetched only while a detail view is open.
+
+export interface DetailBar {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number | null;
+}
+
+export interface DetailKalshi {
+  ticker: string;
+  strike: number | null;
+  yesPrice: number | null; // cents
+  yesBid: number | null;
+  yesAsk: number | null;
+  openTime: number | null;
+  closeTime: number | null;
+  volume: number | null;
+}
+
+export interface ChancePoint {
+  t: number; // minute end, epoch seconds
+  yes: number; // cents, end of minute
+  yesOpen: number | null; // cents, start of minute
+  vol: number | null; // contracts traded that minute, both sides
+}
+
+export interface BookLevel {
+  price: number; // cents
+  qty: number;
+}
+
+export interface DetailBook {
+  upAsks: BookLevel[];
+  upBids: BookLevel[];
+  downAsks: BookLevel[];
+  downBids: BookLevel[];
+  spread: number | null;
+}
+
+export interface DetailData {
+  symbol: string;
+  serverTime: number;
+  windowStart: number;
+  minuteBars: DetailBar[];
+  minuteError: string | null;
+  kalshi: DetailKalshi | null;
+  kalshiError: string | null;
+  chance: ChancePoint[];
+  book: DetailBook | null;
+  bookError: string | null;
+}
+
+export async function fetchDetail(symbol: string): Promise<DetailData> {
+  const res = await fetch(
+    `/api/detail?symbol=${encodeURIComponent(symbol)}`,
+    { headers: { Accept: "application/json" } },
+  );
+  if (!res.ok) {
+    throw new Error(`Detail feed returned HTTP ${res.status}`);
+  }
+  return (await res.json()) as DetailData;
+}

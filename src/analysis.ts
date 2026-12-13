@@ -2,8 +2,9 @@
 // 15-minute contract.
 //
 // The underlying side is deterministic technical analysis over the candle
-// series the server returns: EMA trend, MACD, RSI, momentum and candle
-// structure combine into one score in [-1, 1]. The Kalshi side comes
+// series the server returns: EMA trend, MACD, RSI, momentum, the last
+// 5 closed candles' up/down push and candle structure combine into
+// one score in [-1, 1]. The Kalshi side comes
 // ONLY from the Yes price's movement over the current 15-minute window
 // (live Yes minus the first Yes price sampled this window, tracked
 // server-side): a rising Yes price points Kalshi UP and a falling one
@@ -16,6 +17,9 @@
 // the CALL follows Kalshi and the disagreement is reported on the
 // Analysis (kalshiAgrees / callFollowsKalshi / underlyingDirection vs
 // kalshiDirection) so the card and detail view can show both sides.
+// The same direction also drives the probability lean shown for the
+// first 10 minutes of the window (leanPct, mapped from confidence);
+// the hard call itself is made 5 minutes before the window closes.
 // A scan back over recent candles detects when the underlying call last
 // flipped, and exhaustion signals estimate how likely the current trend
 // is to flip next. The downtrend "bounce" panel scores the classic
@@ -49,8 +53,9 @@ export interface SignalCheck {
 
 export interface Analysis {
   ready: boolean;
-  direction: Direction; // the final CALL direction (follows Kalshi on disagreement)
+  direction: Direction; // the final CALL direction (follows Kalshi on disagreement); also the probability lean's side
   confidence: number; // 0..100, for the final call
+  leanPct: number; // 51..92 — chance the lean side ends the window, mapped from confidence
   strengthLabel: string;
   score: number; // -1..1, the final call's score
   // The two sides behind the call, shown separately in the UI.
@@ -161,13 +166,28 @@ function scoreAt(candles: Candle[], end: number): Scored | null {
     end >= 4 ? ((closes[end] ?? 0) - (closes[end - 4] ?? 0)) / (atr * 2) : 0;
   const rsiN = rsi != null ? (rsi - 50) / 50 : 0;
 
+  // Recent-candles trend: the last 5 CLOSED candles (the candle at
+  // `end` is still forming, so it is excluded — it is still moving).
+  // The sum of their bodies in ATR units, scaled and clamped: five
+  // green candles push up, five red push down, mixed sits near
+  // zero. The /2.5 keeps it discriminating — unscaled, two or three
+  // same-color bodies would already saturate the clamp. This is
+  // the explicit "what have the last few candles been doing" input,
+  // on top of the slower trend lines.
+  let recentSum = 0;
+  for (let i = end - 5; i < end; i++) {
+    const c = candles[i];
+    if (c) recentSum += (c.c - c.o) / atr;
+  }
+
   const clamp = (x: number) => Math.max(-1, Math.min(1, x));
   const score =
-    clamp(spread * 1.1) * 0.35 +
-    clamp(slope * 1.6) * 0.2 +
-    clamp(histN * 1.4) * 0.2 +
-    clamp(rsiN) * 0.15 +
-    clamp(mom) * 0.1;
+    clamp(spread * 1.1) * 0.315 +
+    clamp(slope * 1.6) * 0.18 +
+    clamp(histN * 1.4) * 0.18 +
+    clamp(rsiN) * 0.135 +
+    clamp(mom) * 0.09 +
+    clamp(recentSum / 2.5) * 0.1;
 
   // The call is always directional: the score's sign is the lean, and the
   // confidence number says how strong that lean is.
@@ -188,6 +208,7 @@ export function analyze(
     ready: false,
     direction: "flat",
     confidence: 0,
+    leanPct: 50,
     strengthLabel: "Not enough data",
     score: 0,
     underlyingDirection: "flat",
@@ -304,6 +325,17 @@ export function analyze(
       : confidence >= 40
         ? "Medium"
         : "Weak";
+  // Probability lean for the first 10 minutes of the window: how
+  // likely the lean side (the same direction the hard call would
+  // take right now) is to end the window, mapped smoothly from
+  // confidence. The quadratic keeps Weak leans just above 50
+  // (51–57), Medium higher (57–68) and Strong highest (69–92);
+  // floor 51 so the named side always reads above a coin flip,
+  // cap 92. A lean indicator, not a calibrated forecast.
+  const leanPct = Math.max(
+    51,
+    Math.round(50 + 42 * Math.pow(confidence / 97, 2)),
+  );
 
   const reasons: string[] = [];
   // The Kalshi Yes movement is a core reason for the call, listed first.
@@ -367,8 +399,9 @@ export function analyze(
     reasons.push("The push behind the trend is positive, which backs a move up.");
   else if (now.macdHist < 0)
     reasons.push("The push behind the trend is negative, which backs a move down.");
-  const upCount = candles.slice(-8).filter((c) => c.c >= c.o).length;
-  reasons.push(`${upCount} of the last 8 candles (each candle is 15 minutes) closed up, ${8 - upCount} closed down.`);
+  const last5 = candles.slice(end - 5, end);
+  const upCount = last5.filter((c) => c.c >= c.o).length;
+  reasons.push(`${upCount} of the last 5 candles (each candle is 15 minutes) closed up, ${last5.length - upCount} closed down.`);
 
   // --- Flip detection: scan the call over recent candles --------------------
   const dirs: Direction[] = [];
@@ -595,6 +628,7 @@ export function analyze(
     ready: true,
     direction,
     confidence,
+    leanPct,
     strengthLabel,
     score,
     underlyingDirection,

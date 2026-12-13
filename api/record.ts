@@ -1,7 +1,8 @@
 // GET /api/record — the shared-learning recorder.
 //
 // Called on a schedule (every 15 minutes): fetches the live markets
-// exactly the way /api/markets does, snapshots each live call, and
+// exactly the way /api/markets does, snapshots each window's hard
+// call (reconstructed as of 10 minutes into the window), and
 // finalizes windows that have closed into the shared outcome log in
 // the Blob store. Idempotent and safe to call by anyone: it only
 // records observations, never trades, and never throws — bad market

@@ -1,0 +1,367 @@
+// Detail-view data for ONE market: Yahoo 1-minute bars (the chart's
+// 1m/5m timeframes and the strike-crossing / marker reconstruction),
+// the live Kalshi contract, its 1-minute candlesticks for the current
+// window (chance-of-Up line + per-minute traded volume), and the live
+// Kalshi order book. All from public, unauthenticated endpoints —
+// verified live 2026-12-12 (orderbook + candlesticks + trades all
+// answer without auth).
+//
+// Honest-volume note: Kalshi's trades endpoint returns ~1,000 trades
+// covering only a few seconds on a busy market, so the full window's
+// Up/Down taker split cannot be fetched in a sane number of calls.
+// The per-minute volume here is Kalshi's own candlestick volume
+// (total contracts that minute); the UI labels it as total volume
+// and never invents a split.
+//
+// Cached ~9s per symbol, just under the client's 10-second poll.
+
+import { WATCHLIST, type WatchlistEntry } from "./markets.js";
+
+const KALSHI_BASE = "https://api.elections.kalshi.com/trade-api/v2";
+const CACHE_TTL_MS = 9_000;
+// 6 hours of 1-minute bars: enough history for the indicators to be
+// meaningful on the 1m/5m charts without a huge payload.
+const MINUTE_LOOKBACK_SEC = 6 * 3600;
+
+export interface DetailBar {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number | null;
+}
+
+export interface DetailKalshi {
+  ticker: string;
+  strike: number | null; // floor strike, underlying price units
+  yesPrice: number | null; // cents
+  yesBid: number | null;
+  yesAsk: number | null;
+  openTime: number | null;
+  closeTime: number | null;
+  volume: number | null; // contracts this window
+}
+
+export interface ChancePoint {
+  t: number; // minute end, epoch seconds
+  yes: number; // cents, end of minute
+  yesOpen: number | null; // cents, start of minute
+  vol: number | null; // contracts traded that minute (total, both sides)
+}
+
+export interface BookLevel {
+  price: number; // cents
+  qty: number; // contracts waiting
+}
+
+export interface DetailBook {
+  upAsks: BookLevel[]; // cheapest first
+  upBids: BookLevel[]; // highest first
+  downAsks: BookLevel[];
+  downBids: BookLevel[];
+  spread: number | null; // cents, best Up ask − best Up bid
+}
+
+export interface DetailData {
+  symbol: string;
+  serverTime: number; // epoch ms
+  windowStart: number; // epoch seconds
+  minuteBars: DetailBar[];
+  minuteError: string | null;
+  kalshi: DetailKalshi | null;
+  kalshiError: string | null;
+  chance: ChancePoint[]; // current window, per minute
+  book: DetailBook | null;
+  bookError: string | null;
+}
+
+function kNum(x: unknown): number | null {
+  if (typeof x === "number") return Number.isFinite(x) ? x : null;
+  if (typeof x === "string" && x.trim() !== "") {
+    const n = Number(x);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function kTime(x: unknown): number | null {
+  if (typeof x !== "string") return null;
+  const ms = Date.parse(x);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+interface YahooChart {
+  chart?: {
+    result?: Array<{
+      timestamp?: number[];
+      indicators?: {
+        quote?: Array<{
+          open?: Array<number | null>;
+          high?: Array<number | null>;
+          low?: Array<number | null>;
+          close?: Array<number | null>;
+          volume?: Array<number | null>;
+        }>;
+      };
+    }>;
+  };
+}
+
+async function fetchMinuteBars(
+  entry: WatchlistEntry,
+  nowSec: number,
+): Promise<DetailBar[]> {
+  const start = nowSec - MINUTE_LOOKBACK_SEC;
+  const url =
+    `https://query1.finance.yahoo.com/v8/finance/chart/` +
+    `${encodeURIComponent(entry.symbol)}?interval=1m&period1=${start}` +
+    `&period2=${nowSec + 60}&includePrePost=false`;
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) throw new Error(`Yahoo Finance returned HTTP ${res.status}`);
+  const json = (await res.json()) as YahooChart;
+  const result = json.chart?.result?.[0];
+  if (!result) throw new Error("Yahoo Finance returned no chart data");
+  const quote = result.indicators?.quote?.[0] ?? {};
+  const stamps = result.timestamp ?? [];
+  const bars: DetailBar[] = [];
+  for (let i = 0; i < stamps.length; i++) {
+    const t = stamps[i];
+    const o = quote.open?.[i];
+    const h = quote.high?.[i];
+    const l = quote.low?.[i];
+    const c = quote.close?.[i];
+    if (
+      t == null ||
+      o == null ||
+      h == null ||
+      l == null ||
+      c == null ||
+      !Number.isFinite(o) ||
+      !Number.isFinite(h) ||
+      !Number.isFinite(l) ||
+      !Number.isFinite(c)
+    ) {
+      continue;
+    }
+    bars.push({ t, o, h, l, c, v: kNum(quote.volume?.[i]) });
+  }
+  bars.sort((a, b) => a.t - b.t);
+  return bars;
+}
+
+async function fetchContract(
+  entry: WatchlistEntry,
+  nowSec: number,
+): Promise<DetailKalshi | null> {
+  const url =
+    `${KALSHI_BASE}/markets?series_ticker=` +
+    `${encodeURIComponent(entry.kalshiSeries)}&status=open&limit=10`;
+  const res = await fetch(url, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
+  const json = (await res.json()) as {
+    markets?: Array<Record<string, unknown>>;
+  };
+  const rows = (json.markets ?? []).filter(
+    (r) => typeof r.ticker === "string",
+  );
+  const inWindow = rows.find((r) => {
+    const open = kTime(r.open_time);
+    const close = kTime(r.close_time);
+    return open != null && close != null && nowSec >= open && nowSec < close;
+  });
+  const r = inWindow ?? rows[0];
+  if (!r) return null;
+  const yesBid = kNum(r.yes_bid_dollars);
+  const yesAsk = kNum(r.yes_ask_dollars);
+  const last = kNum(r.last_price_dollars);
+  const yesDollars =
+    last != null && last > 0
+      ? last
+      : yesBid != null && yesAsk != null
+        ? (yesBid + yesAsk) / 2
+        : (yesAsk ?? yesBid ?? last);
+  return {
+    ticker: r.ticker as string,
+    strike: kNum(r.floor_strike),
+    yesPrice: yesDollars != null ? yesDollars * 100 : null,
+    yesBid: yesBid != null ? yesBid * 100 : null,
+    yesAsk: yesAsk != null ? yesAsk * 100 : null,
+    openTime: kTime(r.open_time),
+    closeTime: kTime(r.close_time),
+    volume: kNum(r.volume_fp),
+  };
+}
+
+interface KalshiCandle {
+  end_period_ts?: number;
+  volume_fp?: string;
+  price?: { open_dollars?: string; close_dollars?: string; previous_dollars?: string };
+  yes_bid?: { close_dollars?: string };
+  yes_ask?: { close_dollars?: string };
+}
+
+/** Per-minute Yes price + total traded volume for the current window. */
+async function fetchChance(
+  entry: WatchlistEntry,
+  ticker: string,
+  windowStart: number,
+  nowSec: number,
+): Promise<ChancePoint[]> {
+  const url =
+    `${KALSHI_BASE}/series/${encodeURIComponent(entry.kalshiSeries)}` +
+    `/markets/${encodeURIComponent(ticker)}/candlesticks` +
+    `?start_ts=${windowStart}&end_ts=${nowSec}&period_interval=1`;
+  const res = await fetch(url, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
+  const json = (await res.json()) as { candlesticks?: KalshiCandle[] };
+  const points: ChancePoint[] = [];
+  for (const c of json.candlesticks ?? []) {
+    const t = c.end_period_ts;
+    if (typeof t !== "number" || t <= windowStart || t > nowSec + 60) {
+      continue;
+    }
+    const close = kNum(c.price?.close_dollars);
+    const prev = kNum(c.price?.previous_dollars);
+    const bid = kNum(c.yes_bid?.close_dollars);
+    const ask = kNum(c.yes_ask?.close_dollars);
+    const yesDollars =
+      close ?? prev ?? (bid != null && ask != null ? (bid + ask) / 2 : (ask ?? bid));
+    if (yesDollars == null) continue;
+    const openDollars = kNum(c.price?.open_dollars);
+    points.push({
+      t,
+      yes: yesDollars * 100,
+      yesOpen: openDollars != null ? openDollars * 100 : null,
+      vol: kNum(c.volume_fp),
+    });
+  }
+  points.sort((a, b) => a.t - b.t);
+  return points;
+}
+
+/**
+ * The live order book. Kalshi's public book lists bids on each side
+ * (yes_dollars / no_dollars as [price, quantity] pairs). Asks are
+ * the mirror: an Up ask at 33¢ is a Down bid at 67¢. Top 5 levels
+ * each way, quantities in contracts.
+ */
+async function fetchBook(ticker: string): Promise<DetailBook> {
+  const url = `${KALSHI_BASE}/markets/${encodeURIComponent(ticker)}/orderbook`;
+  const res = await fetch(url, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
+  const json = (await res.json()) as {
+    orderbook_fp?: {
+      yes_dollars?: Array<[string, string]>;
+      no_dollars?: Array<[string, string]>;
+    };
+  };
+  const parse = (rows?: Array<[string, string]>): BookLevel[] =>
+    (rows ?? [])
+      .map(([p, q]) => ({ price: (kNum(p) ?? 0) * 100, qty: kNum(q) ?? 0 }))
+      .filter((l) => l.price > 0 && l.price < 100 && l.qty > 0);
+  const yesBids = parse(json.orderbook_fp?.yes_dollars).sort(
+    (a, b) => b.price - a.price,
+  );
+  const noBids = parse(json.orderbook_fp?.no_dollars).sort(
+    (a, b) => b.price - a.price,
+  );
+  const mirror = (levels: BookLevel[]): BookLevel[] =>
+    levels
+      .map((l) => ({ price: 100 - l.price, qty: l.qty }))
+      .sort((a, b) => a.price - b.price);
+  const upBids = yesBids.slice(0, 5);
+  const downBids = noBids.slice(0, 5);
+  const upAsks = mirror(noBids).slice(0, 5);
+  const downAsks = mirror(yesBids).slice(0, 5);
+  const bestBid = upBids[0]?.price ?? null;
+  const bestAsk = upAsks[0]?.price ?? null;
+  return {
+    upAsks,
+    upBids,
+    downAsks,
+    downBids,
+    spread:
+      bestBid != null && bestAsk != null
+        ? Math.round((bestAsk - bestBid) * 10) / 10
+        : null,
+  };
+}
+
+const cache = new Map<string, { payload: DetailData; fetchedAt: number }>();
+
+export async function getDetail(symbol: string): Promise<DetailData | null> {
+  const entry = WATCHLIST.find((w) => w.symbol === symbol);
+  if (!entry) return null;
+  const now = Date.now();
+  const hit = cache.get(symbol);
+  if (hit && now - hit.fetchedAt < CACHE_TTL_MS) return hit.payload;
+
+  const nowSec = Math.floor(now / 1000);
+  const windowStart = Math.floor(nowSec / 900) * 900;
+
+  const [barsR, contractR] = await Promise.allSettled([
+    fetchMinuteBars(entry, nowSec),
+    fetchContract(entry, nowSec),
+  ]);
+
+  const minuteBars = barsR.status === "fulfilled" ? barsR.value : [];
+  const minuteError =
+    barsR.status === "rejected"
+      ? "The 1-minute price feed did not answer — the 15-minute chart still works."
+      : null;
+  const kalshi = contractR.status === "fulfilled" ? contractR.value : null;
+  const kalshiError =
+    contractR.status === "rejected"
+      ? "Kalshi feed unreachable — no Kalshi numbers to show right now."
+      : kalshi == null
+        ? "No Kalshi bet is open for this market right now."
+        : null;
+
+  let chance: ChancePoint[] = [];
+  let book: DetailBook | null = null;
+  let bookError: string | null = null;
+  if (kalshi) {
+    const [chanceR, bookR] = await Promise.allSettled([
+      fetchChance(entry, kalshi.ticker, windowStart, nowSec),
+      fetchBook(kalshi.ticker),
+    ]);
+    if (chanceR.status === "fulfilled") chance = chanceR.value;
+    if (bookR.status === "fulfilled") {
+      book = bookR.value;
+    } else {
+      bookError = "The Kalshi order book did not answer just now.";
+    }
+  }
+
+  const payload: DetailData = {
+    symbol,
+    serverTime: now,
+    windowStart,
+    minuteBars,
+    minuteError,
+    kalshi,
+    kalshiError,
+    chance,
+    book,
+    bookError,
+  };
+  cache.set(symbol, { payload, fetchedAt: now });
+  return payload;
+}

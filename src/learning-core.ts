@@ -20,11 +20,11 @@ export type FlipBucket = "low" | "medium" | "high";
 export interface WindowOutcome {
   s: string; // market symbol
   w: number; // window start, epoch seconds
-  first: CallDir; // call direction when it first went live
+  first: CallDir; // hard-call direction (made 10 minutes into the window)
   final: CallDir; // call direction at the close
-  conf: StrengthBucket; // confidence bucket at first-live
-  flip: FlipBucket; // flip-risk bucket at first-live
-  flips: number; // confirmed flips after going live
+  conf: StrengthBucket; // confidence bucket at the hard call
+  flip: FlipBucket; // flip-risk bucket at the hard call
+  flips: number; // confirmed flips after the hard call
   out: CallDir; // actual outcome: closed candle's close vs its open
 }
 
@@ -42,10 +42,17 @@ export function flipBucket(flipRisk: number): FlipBucket {
   return flipRisk >= 65 ? "high" : flipRisk >= 40 ? "medium" : "low";
 }
 
-/** The call is live from 5 minutes into the window until it closes. */
+/**
+ * Seconds into the 15-minute window when the hard call is made:
+ * 10 minutes in, 5 minutes before the window closes. Before that
+ * the card shows a probability lean instead of a call.
+ */
+export const HARD_CALL_ELAPSED_SEC = 600;
+
+/** The hard call is live from 10 minutes into the window until it closes. */
 export function isCallLive(nowSec: number): boolean {
   const elapsed = nowSec - Math.floor(nowSec / 900) * 900;
-  return elapsed >= 300 && elapsed < 900;
+  return elapsed >= HARD_CALL_ELAPSED_SEC && elapsed < 900;
 }
 
 /**
@@ -136,7 +143,7 @@ export interface BucketStats {
   total: number;
 }
 
-/** Of the finished windows where the call first went live with this
+/** Of the finished windows where the hard call was made with this
  *  confidence, how many pointed the same way the price actually ended. */
 export function accuracyByConfidence(
   state: LearningState,
@@ -169,6 +176,24 @@ export interface SharedStats {
   held: number;
   perMarket: Record<string, { held: number; total: number }>;
   accuracy: Record<StrengthBucket, { right: number; total: number }>;
+  // Detail-view extras (additive; older payloads may not carry them):
+  // accuracy per market per confidence bucket, and each market's most
+  // recent finished windows (newest last) for the Past Cycles table.
+  perMarketAccuracy?: Record<
+    string,
+    Record<StrengthBucket, { right: number; total: number }>
+  >;
+  recent?: Record<
+    string,
+    Array<{
+      w: number;
+      first: CallDir;
+      final: CallDir;
+      conf: StrengthBucket;
+      flips: number;
+      out: CallDir;
+    }>
+  >;
 }
 
 /** Fetch the shared aggregates; null when the store is unconfigured,

@@ -7,9 +7,12 @@
 // what is DISPLAYED:
 //   - hold lines and accuracy notes, from windows the device has seen
 //     finish ("calls like this one have held 8 times out of 10");
-//   - flip confirmation: once a call is live, the DISPLAYED call only
-//     changes sides after the new direction shows up on 2 data polls
-//     in a row, so one wobbly reading cannot flip the card.
+//   - flip confirmation: once the hard call is live (the last 5
+//     minutes of the window), the DISPLAYED call only changes sides
+//     after the new direction shows up on 2 data polls in a row, so
+//     one wobbly reading cannot flip the card. Before the hard call
+//     the card shows a probability lean, which learning does not
+//     record — outcomes start at the hard call.
 //
 // The pure helpers live in ./learning-core (shared with the
 // server-side recorder); this file owns the browser storage and the
@@ -39,6 +42,7 @@ import {
 export {
   accuracyByConfidence,
   flipBucket,
+  HARD_CALL_ELAPSED_SEC,
   holdLine,
   holdStats,
   isCallLive,
@@ -184,12 +188,13 @@ function newEntry(windowId: number): TrackEntry {
  * Watches every market on every data poll (10 seconds) and keeps two
  * things up to date:
  *   1. the outcome log — when a window rolls over, the window that
- *      just closed is recorded (only if this device saw its call go
- *      live and the closed candle is in the data; ties are
- *      skipped, never guessed);
- *   2. the confirmed call per market — the DISPLAYED call, which only
- *      changes sides after the new direction shows up on 2 polls in
- *      a row. Both reset when the window rolls over.
+ *      just closed is recorded (only if this device saw its hard
+ *      call, 10 minutes into the window, and the closed candle is
+ *      in the data; ties are skipped, never guessed);
+ *   2. the confirmed call per market — the DISPLAYED hard call,
+ *      which only changes sides after the new direction shows up on
+ *      2 polls in a row. Both reset when the window rolls over. The
+ *      probability lean shown before the hard call is not recorded.
  */
 export function useCallLearning(markets: MarketData[]): {
   learning: LearningState;
@@ -238,7 +243,7 @@ export function useCallLearning(markets: MarketData[]): {
       if (!entry || entry.windowId !== windowId) {
         if (entry) {
           // The window that just closed: record it if this device
-          // saw its call go live and the closed candle is in the data.
+          // saw its hard call and the closed candle is in the data.
           const prev = entry;
           const closed = candles.find((c) => c.t === prev.windowId);
           if (
@@ -297,7 +302,7 @@ export function useCallLearning(markets: MarketData[]): {
         };
       }
       if (entry.confirmed == null) {
-        // First live poll of the window: the call is what it is.
+        // First hard-call poll of the window: the call is what it is.
         entry.confirmed = dir;
         confirmedMap().set(m.symbol, {
           direction: dir,

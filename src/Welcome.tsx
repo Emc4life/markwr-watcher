@@ -53,13 +53,13 @@ const STEPS: Step[] = [
   },
   {
     icon: Clock,
-    title: "The call: UP or DOWN",
-    body: "Every card ends with one plain call — CALL: UP or CALL: DOWN. For the first 5 minutes of each window it shows ANALYZING with a countdown instead, so the market has time to pick a direction. The call watches two things: the price trend, and which way Kalshi's Yes price is moving. Rising points up, falling points down.",
+    title: "The lean, then the call",
+    body: "For the first 10 minutes of each window, every card shows a probability lean — like \"68% chance this ends UP\" — updating as the market moves. Then, 5 minutes before the window closes, you get one plain hard call: CALL: UP or CALL: DOWN. Both watch the same two things: the price trend, and which way Kalshi's Yes price is moving. Rising points up, falling points down.",
   },
   {
     icon: MousePointerClick,
     title: "Tap any market for the full story",
-    body: "You get a bigger chart you can pinch, scroll, or drag to zoom, the reasons behind the call, a warning if the call might flip, and — when the price is falling — Bounce Watch, which checks if it might turn back up. If a market says PAUSED, the exchange is closed for now. It wakes up on its own.",
+    body: "You get one plain sentence that sums it up, the call's track record, and a live chart (1-minute, 5-minute, or 15-minute candles) you can pinch, scroll, or drag to zoom — with indicators you can switch on and off, the strike line, Kalshi's order book, the last 10 finished windows, and the reasons behind the call. If a market says PAUSED, the exchange is closed for now. It wakes up on its own.",
   },
   {
     icon: Heart,
