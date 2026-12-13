@@ -22,7 +22,7 @@
 // Confidence buckets derive from the adjusted probability's
 // distance from 50 plus market/trend agreement (see below); the
 // displayed confidence is the lean probability itself. Flip risk
-// (0..100, warning at >= 40, lock check at 7 minutes in) is driven
+// (0..100, warning at >= 40) is driven
 // by that same distance, the time remaining, recent Yes movement
 // magnitude, and the trend-exhaustion warning signs. A contract at
 // 80¢ late in the window has low flip risk; 51¢ early has high.
@@ -40,7 +40,7 @@ export type Direction = "up" | "down" | "flat";
 
 /** Tag recorded with every scoreboard prediction, so stats from one
  *  model never mix silently with the next. Bump on any model change. */
-export const MODEL_VERSION = "level-v1-2026-12-13";
+export const MODEL_VERSION = "edge-v1-2026-12-13";
 
 /** The live Kalshi signal the server returns for a market, if any. */
 export interface KalshiSignal {

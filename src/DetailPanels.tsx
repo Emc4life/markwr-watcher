@@ -1,5 +1,5 @@
 // Detail-view panels below the chart: indicators menu, KALSHI BOOK
-// order book, PAST CYCLES table, CALL STABILITY score, and the big
+// order book, PAST CYCLES table, EDGE CHECK panel, and the big
 // strike / live price / time left / current call cards. Plain words
 // throughout; every number says what it means.
 
@@ -13,6 +13,7 @@ import {
   fmtPrice,
   fmtTime,
 } from "./format";
+import type { ConfirmedCall, EdgeEvaluation } from "./learning";
 
 const UP = "var(--up)";
 const DOWN = "var(--down)";
@@ -322,8 +323,10 @@ export interface PastCycle {
   held: boolean | null; // call held to the close without flipping
   right: boolean | null; // call matched the result
   flipAtMin?: number | null; // minute the locked call first flipped, when known
-  satOut?: boolean; // window sat out at the lock check — no call at all
-  satOutReason?: "flip" | "thin"; // why it sat out, when known
+  satOut?: boolean; // legacy: window sat out at the old lock check
+  satOutReason?: "flip" | "thin";
+  edgeMinute?: number | null;
+  pnlPts?: number | null;
 }
 
 export function PastCyclesPanel({
@@ -388,11 +391,11 @@ export function PastCyclesPanel({
                       c.satOut ? (
                         <span style={{ color: "var(--warn)" }}>
                           {c.satOutReason === "thin"
-                            ? "sat out — too thin"
-                            : "sat out — too flippy"}
+                            ? "sat out — too thin (old rules)"
+                            : "sat out — too flippy (old rules)"}
                         </span>
                       ) : (
-                        "—"
+                        "no edge"
                       )
                     ) : (
                       <span>
@@ -405,6 +408,9 @@ export function PastCyclesPanel({
                           {c.call === "up" ? "▲ UP" : "▼ DOWN"}
                         </span>{" "}
                         {c.right ? "· right" : "· wrong"}
+                        {c.edgeMinute != null
+                          ? ` · edge min ${c.edgeMinute}${c.pnlPts != null ? ` · paper ${c.pnlPts >= 0 ? "+" : "−"}${Math.abs(c.pnlPts).toFixed(1)} pts` : ""}`
+                          : ""}
                         {c.held === false
                           ? c.flipAtMin != null
                             ? ` · flipped ${c.flipAtMin} min in (${fmtTime(c.w + c.flipAtMin * 60)})`
@@ -422,96 +428,76 @@ export function PastCyclesPanel({
       <p className="mt-2 text-sm text-[var(--dim)]">
         The last {cycles.length || 10} finished 15-minute windows:
         where the price started, where it ended, and which way it
-        went. "Our call" locked 7 minutes into the window, and only
-        when flip risk was under 40 — "sat out" windows had no call
-        at all. When a locked call flipped, the flip time is
-        reconstructed minute by minute from the recorded history,
-        so it is precise to about a minute. A dash means no call
-        was recorded for that window.
+        went. Since Dec 13, 2026 a call happens only when our
+        probability beat the ask by more than fees + spread +
+        safety — "no edge" windows are the market looking right,
+        and edge calls show their paper result. Older rows are
+        from the previous locked-call rules.
       </p>
     </section>
   );
 }
 
-// --- CALL STABILITY ----------------------------------------------------------
+// --- Edge check ---------------------------------------------------------------
 
-export function StabilityPanel({
-  score,
-  lockedDir,
-  satOut = false,
+export function EdgePanel({
+  edgeNow,
+  display,
+  thin,
+  elapsedSec,
 }: {
-  /** 0–100, or null before the lock check or in a sat-out window. */
-  score: number | null;
-  lockedDir: "up" | "down" | null;
-  satOut?: boolean;
+  edgeNow: EdgeEvaluation | null;
+  display: ConfirmedCall | null;
+  thin: "spread" | "volume" | null;
+  elapsedSec: number;
 }) {
-  const word =
-    score == null
-      ? satOut
-        ? "NO CALL"
-        : "WAITING"
-      : score >= 75
-        ? "STEADY"
-        : score >= 50
-          ? "FAIRLY STEADY"
-          : score >= 30
-            ? "SHAKY"
-            : "UNSTABLE";
-  const color =
-    score == null
-      ? "var(--dim)"
-      : score >= 50
-        ? UP
-        : score >= 30
-          ? "var(--warn)"
-          : DOWN;
+  const fired = display?.status === "edge";
   return (
     <section
-      aria-label="Call stability"
-      className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-center"
+      aria-label="Edge check"
+      className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4"
     >
       <h3 className="font-mono text-base font-bold tracking-wide text-[var(--text)]">
-        CALL STABILITY
+        EDGE CHECK
       </h3>
-      <p className="mt-1 text-sm text-[var(--dim)]">
-        {score == null
-          ? satOut
-            ? "no call this window — too likely to flip"
-            : "no locked call yet · still leaning"
-          : `since the call locked ${lockedDir === "up" ? "UP" : "DOWN"}`}
+      <p className="mt-2 text-sm text-[var(--dim)]">
+        A call happens only when our probability beats the price
+        you'd pay (the ask) by more than Kalshi's fee + the spread +
+        a 2-point safety margin. That is our model disagreeing
+        enough to speak — not proven edge. Backtests say beating
+        the market price is hard, so most windows the answer is no
+        call, and the paper-trading scoreboard keeps the receipts.
       </p>
-      <div className="mt-3 font-mono text-4xl font-bold text-[var(--text)]">
-        {score == null ? "—" : score}
-        <span className="text-lg text-[var(--dim)]"> / 100 </span>
-        <span className="text-2xl tracking-wide" style={{ color }}>
-          {word}
-        </span>
-      </div>
-      <div
-        className="mt-3 h-2.5 w-full overflow-hidden rounded-full"
-        style={{ background: "var(--border)" }}
-        role="progressbar"
-        aria-valuenow={score ?? 0}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-label="Call stability score"
-      >
-        <div
-          className="h-full rounded-full transition-all duration-500"
-          style={{ width: `${score ?? 0}%`, background: color }}
-        />
-      </div>
-      <div className="mt-1 flex justify-between font-mono text-[11px] text-[var(--dim)]">
-        <span>0 · UNSTABLE</span>
-        <span>100 · STABLE</span>
-      </div>
-      <p className="mt-2 text-left text-sm text-[var(--dim)]">
-        {score == null
-          ? satOut
-            ? "Flip risk was too high at the 7-minute check, so nothing locked and there is no stability score. The lean keeps updating until the window ends."
-            : "The score starts when the call locks, 7 minutes into the window — and only if flip risk is under 40 then. At 40 or higher there is no call that window at all."
-          : "How steady the locked call looks. It starts from how shaky the trend is, loses points if the call has flipped since it locked, and gains a few points for every minute it holds."}
-      </p>
+      {fired ? (
+        <p className="mt-2 text-sm font-semibold text-[var(--text)]">
+          Edge fired this window: {display.edgeDir === "up" ? "▲ UP" : "▼ DOWN"},
+          paper trade at ask {fmtCents(display.edgeAsk)}, edge +
+          {display.edgeAfterFeesPts?.toFixed(1)} after fees.
+        </p>
+      ) : thin != null ? (
+        <p className="mt-2 text-sm font-semibold text-[var(--text)]">
+          Too thin to call right now — no edge call while the book is
+          this quiet.
+        </p>
+      ) : elapsedSec < 120 ? (
+        <p className="mt-2 text-sm font-semibold text-[var(--text)]">
+          Watching — edge checks start at minute 2, to skip opening
+          noise.
+        </p>
+      ) : edgeNow == null ? (
+        <p className="mt-2 text-sm font-semibold text-[var(--text)]">
+          No live two-sided quote, so there is no ask to beat.
+        </p>
+      ) : (
+        <p className="mt-2 text-sm font-semibold text-[var(--text)]">
+          Closest side {edgeNow.dir === "up" ? "▲ UP" : "▼ DOWN"}:
+          ask {fmtCents(edgeNow.ask)}, fee {edgeNow.feePts.toFixed(1)}{" "}
+          pts + spread {edgeNow.spreadPts.toFixed(1)} + safety 2 =
+          buffer {edgeNow.bufferPts.toFixed(1)}. Gap after all that:{" "}
+          {edgeNow.edgeAfterFeesPts.toFixed(1)} pts — needs to be
+          above 0.
+        </p>
+      )}
     </section>
   );
 }

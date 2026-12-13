@@ -7,14 +7,11 @@
 // what is DISPLAYED:
 //   - hold lines and accuracy notes, from windows the device has seen
 //     finish ("calls like this one have held 8 times out of 10");
-//   - the lock check: at the first poll 7 minutes into the window,
-//     the call locks only if flip risk is under 40. At 40 or higher
-//     there is no call that window at all — the lean keeps showing
-//     and no outcome is recorded (the sat-out window is remembered
-//     only so the app can count it). Once locked, the DISPLAYED
-//     call only changes sides after the new direction shows up on
-//     2 data polls in a row, so one wobbly reading cannot flip the
-//     card. Before the check the card shows a probability lean.
+//   - edge-only calls (2026-12-13): from minute 2, the first poll
+//     where our model probability beats the ask by more than fees
+//     + spread + safety records the window's one edge call. Most
+//     windows never fire — "market looks right, no edge" — and no
+//     outcome is recorded. Thin/stale/paused feeds never fire.
 //
 // The pure helpers live in ./learning-core (shared with the
 // server-side recorder); this file owns the browser storage and the
@@ -26,18 +23,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { analyze } from "./analysis";
 import type { MarketData } from "./api";
 import {
-  decideLock,
+  EDGE_START_ELAPSED_SEC,
+  evaluateEdge,
   fetchSharedStats,
   flipBucket,
-  HARD_CALL_ELAPSED_SEC,
   kalshiSignal,
   liveCandles,
+  paperPnlPts,
   thinReason,
   type CallDir,
   type ConfirmedCall,
-  type LockStatus,
   type SatOutWindow,
-  type FlipBucket,
   type LearningState,
   type SharedStats,
   type StrengthBucket,
@@ -47,16 +43,18 @@ import {
 // Re-exported so existing imports from "./learning" keep working.
 export {
   accuracyByConfidence,
-  decideLock,
+  EDGE_SAFETY_PTS,
+  EDGE_START_ELAPSED_SEC,
+  evaluateEdge,
   flipBucket,
-  HARD_CALL_ELAPSED_SEC,
-  LOCK_FLIP_RISK_THRESHOLD,
   holdLine,
   holdStats,
-  isCallLive,
+  kalshiFeePts,
   kalshiSignal,
   learningNote,
   liveCandles,
+  paperLine,
+  paperPnlPts,
   receiptLine,
   thinReason,
   scoreboardLine,
@@ -68,8 +66,10 @@ export {
 export type {
   BucketStats,
   CallDir,
+  CallStatus,
   ConfirmedCall,
-  LockStatus,
+  EdgeCallRecord,
+  EdgeEvaluation,
   SatOutWindow,
   FlipBucket,
   HoldStats,
@@ -149,23 +149,17 @@ function addOutcome(state: LearningState, o: WindowOutcome): LearningState {
   return { ...state, outcomes };
 }
 
-function addSatOut(state: LearningState, o: SatOutWindow): LearningState {
-  const satOuts = state.satOuts ?? [];
-  if (satOuts.some((x) => x.s === o.s && x.w === o.w)) return state;
-  return { ...state, satOuts: [...satOuts, o].slice(-MAX_OUTCOMES) };
-}
-
 export function pendingCall(): ConfirmedCall {
   return {
-    direction: null,
-    flipFrom: null,
-    flipAt: null,
-    lockStatus: "pending",
-    lockedDir: null,
-    lockConf: null,
-    lockConfidence: null,
-    lockFlipRisk: null,
-    lockReason: null,
+    status: "watching",
+    edgeDir: null,
+    edgeElapsedSec: null,
+    edgeAsk: null,
+    edgeAfterFeesPts: null,
+    modelProbUpAtCall: null,
+    marketProbUpAtCall: null,
+    conf: null,
+    flipRiskAtCall: null,
   };
 }
 
@@ -200,73 +194,25 @@ export function useSharedStats(): SharedStats | null {
 
 interface TrackEntry {
   windowId: number;
-  lockStatus: LockStatus;
-  firstLive: {
-    dir: CallDir;
-    conf: StrengthBucket;
-    flip: FlipBucket;
-    confidence: number;
-    flipRisk: number;
-  } | null;
-  lockFlipRisk: number | null;
-  lockReason: "flip" | "thin" | null;
-  flips: number;
-  firstFlipAt: number | null;
-  lastDir: CallDir | null; // last confirmed direction seen in this window
-  confirmed: CallDir | null;
-  pendingDir: CallDir | null;
-  pendingCount: number;
-  flipFrom: CallDir | null;
-  flipAt: number | null;
+  call: ConfirmedCall;
+  conf: StrengthBucket | null;
+  flipRisk: number | null;
 }
 
 function newEntry(windowId: number): TrackEntry {
-  return {
-    windowId,
-    lockStatus: "pending",
-    firstLive: null,
-    lockFlipRisk: null,
-    lockReason: null,
-    flips: 0,
-    firstFlipAt: null,
-    lastDir: null,
-    confirmed: null,
-    pendingDir: null,
-    pendingCount: 0,
-    flipFrom: null,
-    flipAt: null,
-  };
-}
-
-function entryCall(entry: TrackEntry): ConfirmedCall {
-  return {
-    direction: entry.lockStatus === "locked" ? entry.confirmed : null,
-    flipFrom: entry.flipFrom,
-    flipAt: entry.flipAt,
-    lockStatus: entry.lockStatus,
-    lockedDir: entry.firstLive?.dir ?? null,
-    lockConf: entry.firstLive?.conf ?? null,
-    lockConfidence: entry.firstLive?.confidence ?? null,
-    lockFlipRisk: entry.lockFlipRisk,
-    lockReason: entry.lockReason,
-  };
+  return { windowId, call: pendingCall(), conf: null, flipRisk: null };
 }
 
 /**
- * Watches every market on every data poll (10 seconds) and keeps
- * three things up to date:
- *   1. the one-time lock decision — at the first fresh poll at or
- *      after 7 minutes into the window, flip risk under 40 locks
- *      the call for the rest of the window; 40 or higher means no
- *      call that window at all (never a later lock);
- *   2. the outcome log — when a window rolls over, a locked window
- *      is recorded (only if this device saw the lock and the closed
- *      candle is in the data; ties are skipped, never guessed).
- *      Sat-out windows record no outcome, only a sat-out count;
- *   3. the confirmed call per market — the DISPLAYED locked call,
- *      which only changes sides after the new direction shows up on
- *      2 polls in a row. All reset when the window rolls over. The
- *      probability lean is never recorded as a call.
+ * Watches every market on every data poll (10 seconds):
+ *   1. edge detection — from minute 2 of the window, the first
+ *      poll where our model probability beats the ask by more
+ *      than fees + spread + safety records the window's one edge
+ *      call (thin/stale/paused feeds never fire);
+ *   2. the outcome log — when a window rolls over, an edge call
+ *      is recorded with its paper P&L (only if this device saw it
+ *      fire and the closed candle is in the data; ties skipped).
+ *      No-edge windows record nothing.
  */
 export function useCallLearning(markets: MarketData[]): {
   learning: LearningState;
@@ -294,27 +240,14 @@ export function useCallLearning(markets: MarketData[]): {
     let learningChanged = false;
     let nextConfirmed = confirmedRef.current;
     let confirmedChanged = false;
-    const confirmedMap = (): Map<string, ConfirmedCall> => {
-      if (!confirmedChanged) {
-        nextConfirmed = new Map(confirmedRef.current);
-        confirmedChanged = true;
-      }
-      return nextConfirmed;
-    };
     const publish = (symbol: string, entry: TrackEntry) => {
-      const next = entryCall(entry);
       const prev = nextConfirmed.get(symbol);
-      if (
-        !prev ||
-        prev.direction !== next.direction ||
-        prev.flipFrom !== next.flipFrom ||
-        prev.flipAt !== next.flipAt ||
-        prev.lockStatus !== next.lockStatus ||
-        prev.lockedDir !== next.lockedDir ||
-        prev.lockFlipRisk !== next.lockFlipRisk ||
-        prev.lockReason !== next.lockReason
-      ) {
-        confirmedMap().set(symbol, next);
+      if (prev !== entry.call) {
+        if (!confirmedChanged) {
+          nextConfirmed = new Map(confirmedRef.current);
+          confirmedChanged = true;
+        }
+        nextConfirmed.set(symbol, entry.call);
       }
     };
 
@@ -325,29 +258,38 @@ export function useCallLearning(markets: MarketData[]): {
       const windowId = lastC.t;
       const feedAge =
         m.marketTime != null ? nowSec - m.marketTime : Infinity;
-      const fresh = feedAge <= 180;
+      const fresh = feedAge <= 180 && !m.stale && !(m.kalshi?.stale ?? false);
 
       let entry = trackRef.current.get(m.symbol);
       if (!entry || entry.windowId !== windowId) {
-        if (entry) {
-          // The window that just closed: record it only if it locked
-          // and the closed candle is in the data.
+        if (entry && entry.call.status === "edge" && entry.call.edgeDir) {
           const prev = entry;
           const closed = candles.find((c) => c.t === prev.windowId);
-          if (prev.firstLive && closed && closed.c !== closed.o) {
+          if (closed && closed.c !== closed.o) {
+            const out: CallDir = closed.c > closed.o ? "up" : "down";
             const outcome: WindowOutcome = {
               s: m.symbol,
               w: prev.windowId,
-              first: prev.firstLive.dir,
-              final: prev.lastDir ?? prev.firstLive.dir,
-              conf: prev.firstLive.conf,
-              flip: prev.firstLive.flip,
-              flips: prev.flips,
-              flipAtMin:
-                prev.firstFlipAt != null
-                  ? Math.floor((prev.firstFlipAt - prev.windowId) / 60)
-                  : null,
-              out: closed.c > closed.o ? "up" : "down",
+              first: prev.call.edgeDir as CallDir,
+              final: prev.call.edgeDir as CallDir,
+              conf: prev.conf ?? "Weak",
+              flip: flipBucket(prev.flipRisk ?? 50),
+              flips: 0,
+              flipAtMin: null,
+              out,
+              kind: "edge",
+              edgeMinute: Math.floor(
+                (prev.call.edgeElapsedSec ?? 0) / 60,
+              ),
+              ask: prev.call.edgeAsk ?? undefined,
+              pnlPts:
+                prev.call.edgeAsk != null
+                  ? paperPnlPts({
+                      dir: prev.call.edgeDir as CallDir,
+                      ask: prev.call.edgeAsk,
+                      out,
+                    })
+                  : undefined,
             };
             const added = addOutcome(nextLearning, outcome);
             if (added !== nextLearning) {
@@ -361,90 +303,36 @@ export function useCallLearning(markets: MarketData[]): {
         publish(m.symbol, entry);
       }
 
-      // Only the current wall-clock window can take the lock check or
-      // update a locked call; a stale/paused feed decides nothing.
       if (!fresh || windowId !== wallWindow) continue;
-      if (elapsed < HARD_CALL_ELAPSED_SEC) continue;
-      const a = analyze(candles, kalshiSignal(m), {
+      if (elapsed < EDGE_START_ELAPSED_SEC) continue;
+      if (entry.call.status === "edge") continue;
+      const sig = kalshiSignal(m);
+      if (!sig || thinReason(sig.yesSpread, sig.yesVolume) != null) {
+        continue;
+      }
+      const a = analyze(candles, sig, {
         secondsRemaining: 900 - elapsed,
       });
-      if (!a.ready || (a.direction !== "up" && a.direction !== "down")) {
-        continue;
-      }
-      const dir = a.direction as CallDir;
-
-      if (entry.lockStatus === "pending") {
-        // The one-time check. A thin market (spread over 10¢ or
-        // under 100 contracts traded) sits out too. This decision
-        // holds for the window:
-        // locked stays locked (the displayed call may still flip
-        // with 2-poll confirmation); sat-out never locks later.
-        const sig = kalshiSignal(m);
-        const thin = sig
-          ? thinReason(sig.yesSpread, sig.yesVolume)
-          : null;
-        entry.lockStatus =
-          thin != null ? "sat-out" : decideLock(elapsed, a.flipRisk);
-        entry.lockReason =
-          entry.lockStatus === "sat-out"
-            ? thin != null
-              ? "thin"
-              : "flip"
-            : null;
-        entry.lockFlipRisk = a.flipRisk;
-        if (entry.lockStatus === "locked") {
-          entry.firstLive = {
-            dir,
-            conf: a.strengthLabel as StrengthBucket,
-            flip: flipBucket(a.flipRisk),
-            confidence: a.confidence,
-            flipRisk: a.flipRisk,
-          };
-          entry.confirmed = dir;
-          entry.lastDir = dir;
-        } else {
-          const added = addSatOut(nextLearning, {
-            s: m.symbol,
-            w: windowId,
-            flipRisk: a.flipRisk,
-            reason: entry.lockReason ?? "flip",
-          });
-          if (added !== nextLearning) {
-            nextLearning = added;
-            learningChanged = true;
-          }
-        }
-        publish(m.symbol, entry);
-        continue;
-      }
-
-      if (entry.lockStatus !== "locked") continue;
-      if (entry.confirmed == null) {
-        entry.confirmed = dir;
-      } else if (dir !== entry.confirmed) {
-        // New direction: it must show up on 2 polls in a row before
-        // the displayed call changes. One wobbly reading is not a flip.
-        if (entry.pendingDir === dir) {
-          entry.pendingCount += 1;
-          if (entry.pendingCount >= 2) {
-            const from = entry.confirmed;
-            entry.confirmed = dir;
-            entry.flips += 1;
-            if (entry.firstFlipAt == null) entry.firstFlipAt = nowSec;
-            entry.pendingDir = null;
-            entry.pendingCount = 0;
-            entry.flipFrom = from;
-            entry.flipAt = nowSec;
-          }
-        } else {
-          entry.pendingDir = dir;
-          entry.pendingCount = 1;
-        }
-      } else {
-        entry.pendingDir = null;
-        entry.pendingCount = 0;
-      }
-      entry.lastDir = entry.confirmed;
+      if (!a.ready || a.marketProbUp == null) continue;
+      const edge = evaluateEdge({
+        modelProbUp: a.adjustedProbUp,
+        yesBid: sig.yesBid,
+        yesAsk: sig.yesAsk,
+      });
+      if (!edge || !edge.fires) continue;
+      entry.conf = a.strengthLabel as StrengthBucket;
+      entry.flipRisk = a.flipRisk;
+      entry.call = {
+        status: "edge",
+        edgeDir: edge.dir,
+        edgeElapsedSec: elapsed,
+        edgeAsk: edge.ask,
+        edgeAfterFeesPts: edge.edgeAfterFeesPts,
+        modelProbUpAtCall: a.adjustedProbUp,
+        marketProbUpAtCall: a.marketProbUp,
+        conf: entry.conf,
+        flipRiskAtCall: a.flipRisk,
+      };
       publish(m.symbol, entry);
     }
 

@@ -47,15 +47,18 @@ import {
   type KalshiSignal,
 } from "../../src/analysis.js";
 import {
-  decideLock,
+  EDGE_START_ELAPSED_SEC,
+  edgeSummary,
+  evaluateEdge,
   flipBucket,
-  HARD_CALL_ELAPSED_SEC,
   isCallLive,
   kalshiSignal,
   liveCandles,
+  paperPnlPts,
   scoreboardSummary,
   thinReason,
   type CallDir,
+  type EdgeCallRecord,
   type FlipBucket,
   type ScoreboardRow,
   type SharedStats,
@@ -105,7 +108,7 @@ export interface ScoreboardPending {
   modelProbUp: number; // percent
   marketProbUp: number; // percent (Yes price at the check)
   modelVersion: string;
-  decision: "locked" | "sat-out";
+  decision: "edge" | "no-edge" | "locked" | "sat-out";
   flipRisk: number;
 }
 
@@ -126,7 +129,26 @@ export interface SharedLearningState {
   // rows (capped at 2000, newest last) Brier-scored in aggregateStats.
   scoreboardPending?: Record<string, ScoreboardPending>;
   scoreboard?: ScoreboardRow[];
+  // Edge era: fired calls awaiting close, finished paper trades,
+  // highest minute evaluated per window, no-edge window count.
+  edgePending?: Record<string, EdgePending>;
+  edgeCalls?: EdgeCallRecord[];
+  edgeChecked?: Record<string, number>;
+  noEdgeCount?: number;
   updatedAt: string | null;
+}
+
+export interface EdgePending {
+  s: string;
+  w: number;
+  dir: CallDir;
+  minute: number;
+  modelProbUp: number;
+  marketProbUp: number;
+  ask: number;
+  edgeAfterFeesPts: number;
+  conf: StrengthBucket;
+  flipRisk: number;
 }
 
 export function emptyState(): SharedLearningState {
@@ -139,6 +161,10 @@ export function emptyState(): SharedLearningState {
     satOutRecent: [],
     scoreboardPending: {},
     scoreboard: [],
+    edgePending: {},
+    edgeCalls: [],
+    edgeChecked: {},
+    noEdgeCount: 0,
     updatedAt: null,
   };
 }
@@ -227,6 +253,26 @@ export async function loadState(): Promise<SharedLearningState | null> {
               (r.out === "up" || r.out === "down"),
           )
         : [],
+      edgePending:
+        p.edgePending && typeof p.edgePending === "object"
+          ? p.edgePending
+          : {},
+      edgeCalls: Array.isArray(p.edgeCalls)
+        ? p.edgeCalls.filter(
+            (r) =>
+              r != null &&
+              typeof r === "object" &&
+              typeof r.s === "string" &&
+              typeof r.w === "number" &&
+              typeof r.pnlPts === "number",
+          )
+        : [],
+      edgeChecked:
+        p.edgeChecked && typeof p.edgeChecked === "object"
+          ? p.edgeChecked
+          : {},
+      noEdgeCount:
+        typeof p.noEdgeCount === "number" ? p.noEdgeCount : 0,
       outcomes: outcomes.filter(
         (o) =>
           o != null &&
@@ -344,6 +390,8 @@ export function aggregateStats(
       state.scoreboard ?? [],
       Object.keys(state.scoreboardPending ?? {}).length,
     ),
+    edge: edgeSummary(state.edgeCalls ?? []),
+    noEdge: state.noEdgeCount ?? 0,
   };
 }
 
@@ -454,27 +502,40 @@ export function flipMinuteFromHistory(args: {
 }
 
 /**
- * Decides one window's lock, reconstructed as of the 7-minute
- * mark: the forming candle rebuilt from Yahoo 1-minute bars up to
- * the mark, the Kalshi Yes level at the mark (from candlesticks
- * truncated there), then
- * the same analyze() the site runs. Flip risk under 40 stores a
- * locked snapshot; 40 or higher records a sat-out window (counted,
- * no outcome, never a later lock). Returns true when a decision
- * was recorded. When any history needed for an honest
- * reconstruction is unavailable — thin 1-minute bars, a contract
- * that cannot be resolved, missing Kalshi candlesticks — the
- * window is skipped with a note, never faked from later data. The
- * one trend-only case is a current window where Kalshi confirms
- * no contract is open: the site's lock check was trend-only too.
+ * Evaluates the edge rule for one window, reconstructed minute by
+ * minute (minutes 2..15, or up to the current minute for the live
+ * window): forming candle from Yahoo 1-minute bars truncated at
+ * each minute mark, Kalshi signal (midpoint + bid/ask) truncated
+ * there, same analyze() + evaluateEdge() the site runs. The first
+ * minute the rule fires is the window's recorded edge call — the
+ * same semantics as the client, to about a minute. Thin minutes
+ * never fire. At minute 7 the Brier scoreboard row is logged
+ * (decision = edge state at 7:00). A closed window evaluated
+ * through minute 15 with no firing counts once as no-edge.
+ * History gaps skip minutes honestly, never guessed; a window
+ * whose contract cannot be resolved is left unchecked for a later
+ * run. Returns true when state changed.
  */
-async function snapshotHardCall(
+async function evaluateEdgeWindow(
   state: SharedLearningState,
   m: Market,
   w: number,
   nowSec: number,
   notes: TickNote[],
 ): Promise<boolean> {
+  const key = snapshotKey(m.symbol, w);
+  state.edgePending = state.edgePending ?? {};
+  state.edgeChecked = state.edgeChecked ?? {};
+  if (state.edgePending[key]) return false;
+  if ((state.edgeCalls ?? []).some((r) => r.s === m.symbol && r.w === w)) {
+    return false;
+  }
+  const checked = state.edgeChecked[key] ?? 1;
+  const closed = nowSec >= w + 900;
+  const upTo = closed
+    ? 15
+    : Math.min(15, Math.floor((nowSec - w) / 60));
+  if (upTo <= checked) return false;
   const prior = m.candles.filter((c) => c.t < w);
   if (prior.length < 30) {
     notes.push({
@@ -483,43 +544,23 @@ async function snapshotHardCall(
     });
     return false;
   }
-  const bars = await fetchMinuteBars(
-    m.symbol,
-    w,
-    w + HARD_CALL_ELAPSED_SEC,
-  );
-  if (!bars || bars.length === 0) {
-    notes.push({
-      symbol: m.symbol,
-      note: `window ${w} skipped (no 1-minute bars — market closed or history unavailable)`,
-    });
-    return false;
-  }
-  const windowCandle = m.candles.find((c) => c.t === w);
-  const forming = reconstructFormingCandle(
-    bars,
-    w,
-    windowCandle?.o ?? null,
-    HARD_CALL_ELAPSED_SEC,
-  );
-  if (!forming) {
-    notes.push({
-      symbol: m.symbol,
-      note: `window ${w} skipped (1-minute bars too thin to reconstruct the lock check)`,
-    });
-    return false;
-  }
-
   const wallWindow = Math.floor(nowSec / 900) * 900;
   let ticker: string | null = null;
-  let signal: KalshiSignal | null = null;
   if (w === wallWindow && m.kalshi && m.kalshi.closeTime === w + 900) {
     ticker = m.kalshi.ticker;
   } else if (w === wallWindow && !m.kalshi && !m.kalshiError) {
-    // Kalshi answered and lists no open contract for this window:
-    // the site's lock check rested on the price trend alone, and so
-    // does this decision.
-    ticker = null;
+    // Kalshi lists no open contract: no ask to beat, no edge call
+    // can be priced. Mark checked so we don't spin on it.
+    state.edgeChecked[key] = upTo;
+    if (closed) {
+      state.noEdgeCount = (state.noEdgeCount ?? 0) + 1;
+      delete state.edgeChecked[key];
+    }
+    notes.push({
+      symbol: m.symbol,
+      note: `window ${w}: no Kalshi contract — no edge call possible`,
+    });
+    return true;
   } else {
     const look = await fetchKalshiTickerForWindow(m.symbol, w);
     if (look.status !== "found") {
@@ -531,112 +572,201 @@ async function snapshotHardCall(
     }
     ticker = look.ticker;
   }
-  if (ticker) {
-    signal = await fetchKalshiWindowSignal(
-      m.symbol,
-      ticker,
-      w,
-      w + HARD_CALL_ELAPSED_SEC,
-    );
-    if (!signal) {
-      notes.push({
-        symbol: m.symbol,
-        note: `window ${w} skipped (Kalshi history unavailable)`,
-      });
-      return false;
-    }
-  }
-
-  const a = analyze([...prior.slice(-119), forming], signal, {
-    secondsRemaining: 900 - HARD_CALL_ELAPSED_SEC,
-  });
-  if (!a.ready || (a.direction !== "up" && a.direction !== "down")) {
+  const bars = await fetchMinuteBars(m.symbol, w, w + upTo * 60);
+  if (!bars || bars.length === 0) {
     notes.push({
       symbol: m.symbol,
-      note: `window ${w} skipped (call not ready)`,
+      note: `window ${w} skipped (no 1-minute bars — market closed or history unavailable)`,
     });
     return false;
   }
-  const dir = a.direction as CallDir;
-  // Thin market at the check (spread over 10¢ or under 100
-  // contracts traded, from the candlesticks truncated at the mark):
-  // no call, sat out with reason "thin", whatever flip risk says.
-  const thin = signal
-    ? thinReason(signal.yesSpread, signal.yesVolume)
-    : null;
-  const decision =
-    thin != null ||
-    decideLock(HARD_CALL_ELAPSED_SEC, a.flipRisk) === "sat-out"
-      ? "sat-out"
-      : "locked";
-  // Scoreboard: log our probability and the market's at the check,
-  // locked or sat out, so both can be Brier-scored at the close.
-  // Only when a live Kalshi price exists — without one there is no
-  // market number to score against, and inventing one would lie.
-  if (a.marketProbUp != null) {
-    state.scoreboardPending = state.scoreboardPending ?? {};
-    const key = snapshotKey(m.symbol, w);
-    if (
-      !state.scoreboardPending[key] &&
-      !(state.scoreboard ?? []).some((r) => r.s === m.symbol && r.w === w)
-    ) {
-      state.scoreboardPending[key] = {
-        s: m.symbol,
-        w,
-        modelProbUp: Math.round(a.adjustedProbUp * 100) / 100,
-        marketProbUp: Math.round(a.marketProbUp * 100) / 100,
-        modelVersion: MODEL_VERSION,
-        decision,
-        flipRisk: a.flipRisk,
-      };
-    }
-  }
-  if (decision === "sat-out") {
-    state.satOutDecisions = state.satOutDecisions ?? {};
-    state.satOutDecisions[snapshotKey(m.symbol, w)] = {
-      flipRisk: a.flipRisk,
-      reason: thin != null ? "thin" : "flip",
-    };
-    state.satOutCount = (state.satOutCount ?? 0) + 1;
-    state.satOutByMarket = state.satOutByMarket ?? {};
-    state.satOutByMarket[m.symbol] =
-      (state.satOutByMarket[m.symbol] ?? 0) + 1;
-    state.satOutRecent = [
-      ...(state.satOutRecent ?? []),
-      {
-        s: m.symbol,
-        w,
-        flipRisk: a.flipRisk,
-        reason: thin != null ? ("thin" as const) : ("flip" as const),
-      },
-    ].slice(-MAX_OUTCOMES);
+  const signals = await fetchKalshiMinuteSignals(m.symbol, ticker, w);
+  if (!signals) {
     notes.push({
       symbol: m.symbol,
-      note:
-        thin != null
-          ? `sat out window ${w} (too thin to call at the 7-minute check: ${thin === "spread" ? `spread ${signal?.yesSpread?.toFixed(1)}¢` : `volume ${Math.round(signal?.yesVolume ?? 0)} contracts`} — no call)`
-          : `sat out window ${w} (flip risk ${a.flipRisk} at the 7-minute check — no call)`,
+      note: `window ${w} skipped (Kalshi history unavailable)`,
     });
-    return true;
+    return false;
   }
-  state.snapshots[snapshotKey(m.symbol, w)] = {
-    ticker,
-    dir,
-    conf: a.strengthLabel as StrengthBucket,
-    flip: flipBucket(a.flipRisk),
-    lockElapsedSec: HARD_CALL_ELAPSED_SEC,
-    lastDir: dir,
-    pendingDir: null,
-    pendingCount: 0,
-    flips: 0,
-  };
-  notes.push({
-    symbol: m.symbol,
-    note: `locked ${dir} (${a.strengthLabel}, flip risk ${a.flipRisk}) for window ${w}`,
-  });
-  return true;
+  const windowCandle = m.candles.find((c) => c.t === w);
+  let changed = false;
+  let firedBy7 = false;
+  for (let minute = Math.max(2, checked + 1); minute <= upTo; minute++) {
+    const forming = reconstructFormingCandle(
+      bars,
+      w,
+      windowCandle?.o ?? null,
+      minute * 60,
+    );
+    const signal = signals.get(minute) ?? null;
+    state.edgeChecked[key] = minute;
+    changed = true;
+    if (!forming || !signal) continue;
+    const a = analyze([...prior.slice(-119), forming], signal, {
+      secondsRemaining: 900 - minute * 60,
+    });
+    if (!a.ready || a.marketProbUp == null) continue;
+    // Brier scoreboard at the 7-minute mark, edge or not.
+    if (minute === 7) {
+      const edge7 =
+        thinReason(signal.yesSpread, signal.yesVolume) == null
+          ? evaluateEdge({
+              modelProbUp: a.adjustedProbUp,
+              yesBid: signal.yesBid,
+              yesAsk: signal.yesAsk,
+            })
+          : null;
+      firedBy7 = edge7?.fires === true;
+      state.scoreboardPending = state.scoreboardPending ?? {};
+      if (
+        !state.scoreboardPending[key] &&
+        !(state.scoreboard ?? []).some(
+          (r) => r.s === m.symbol && r.w === w,
+        )
+      ) {
+        state.scoreboardPending[key] = {
+          s: m.symbol,
+          w,
+          modelProbUp: Math.round(a.adjustedProbUp * 100) / 100,
+          marketProbUp: Math.round(a.marketProbUp * 100) / 100,
+          modelVersion: MODEL_VERSION,
+          decision: firedBy7 ? "edge" : "no-edge",
+          flipRisk: a.flipRisk,
+        };
+      }
+    }
+    if (thinReason(signal.yesSpread, signal.yesVolume) != null) {
+      continue;
+    }
+    const edge = evaluateEdge({
+      modelProbUp: a.adjustedProbUp,
+      yesBid: signal.yesBid,
+      yesAsk: signal.yesAsk,
+    });
+    if (edge?.fires) {
+      state.edgePending[key] = {
+        s: m.symbol,
+        w,
+        dir: edge.dir,
+        minute,
+        modelProbUp: Math.round(a.adjustedProbUp * 100) / 100,
+        marketProbUp: Math.round(a.marketProbUp * 100) / 100,
+        ask: edge.ask,
+        edgeAfterFeesPts: Math.round(edge.edgeAfterFeesPts * 100) / 100,
+        conf: a.strengthLabel as StrengthBucket,
+        flipRisk: a.flipRisk,
+      };
+      notes.push({
+        symbol: m.symbol,
+        note: `edge call ${edge.dir} minute ${minute} window ${w}: our ${a.adjustedProbUp.toFixed(1)}% Up vs ask ${edge.ask.toFixed(1)}¢, edge +${edge.edgeAfterFeesPts.toFixed(1)} after fees`,
+      });
+      return true;
+    }
+  }
+  if (closed && upTo >= 15) {
+    state.noEdgeCount = (state.noEdgeCount ?? 0) + 1;
+    delete state.edgeChecked[key];
+    notes.push({
+      symbol: m.symbol,
+      note: `window ${w}: market looked right — no edge`,
+    });
+    changed = true;
+  }
+  return changed;
 }
 
+/**
+ * Finalizes fired edge calls whose windows closed: paper P&L per
+ * contract (buy at ask, settle, minus fee) plus a WindowOutcome
+ * row (kind "edge") so accuracy/Past Cycles include them. Ties or
+ * missing candles drop without a row — never guessed.
+ */
+export function finalizeEdgePending(
+  state: SharedLearningState,
+  symbol: string,
+  candles: Array<{ t: number; o: number; c: number }>,
+  nowSec: number,
+  notes: TickNote[],
+): number {
+  const pending = state.edgePending ?? {};
+  let done = 0;
+  for (const key of Object.keys(pending)) {
+    if (!key.startsWith(`${symbol}:`)) continue;
+    const entry = pending[key];
+    if (!entry || entry.w + 900 > nowSec) continue;
+    const closedCandle = candles.find((c) => c.t === entry.w);
+    if (!closedCandle) {
+      if (entry.w + 900 + 3600 < nowSec) {
+        delete pending[key];
+        notes.push({
+          symbol,
+          note: `edge window ${entry.w} dropped (no closed candle)`,
+        });
+      }
+      continue;
+    }
+    delete pending[key];
+    if (state.edgeChecked) delete state.edgeChecked[key];
+    if (closedCandle.c === closedCandle.o) {
+      notes.push({
+        symbol,
+        note: `edge window ${entry.w} dropped (exact tie)`,
+      });
+      continue;
+    }
+    const out: CallDir = closedCandle.c > closedCandle.o ? "up" : "down";
+    const pnlPts =
+      Math.round(
+        paperPnlPts({ dir: entry.dir, ask: entry.ask, out }) * 100,
+      ) / 100;
+    const record: EdgeCallRecord = {
+      s: entry.s,
+      w: entry.w,
+      dir: entry.dir,
+      minute: entry.minute,
+      modelProbUp: entry.modelProbUp,
+      marketProbUp: entry.marketProbUp,
+      ask: entry.ask,
+      edgeAfterFeesPts: entry.edgeAfterFeesPts,
+      out,
+      pnlPts,
+    };
+    if (
+      !(state.edgeCalls ?? []).some(
+        (r) => r.s === record.s && r.w === record.w,
+      )
+    ) {
+      state.edgeCalls = [...(state.edgeCalls ?? []), record].slice(-2000);
+      done += 1;
+    }
+    const outcome: WindowOutcome = {
+      s: entry.s,
+      w: entry.w,
+      first: entry.dir,
+      final: entry.dir,
+      conf: entry.conf,
+      flip: flipBucket(entry.flipRisk),
+      flips: 0,
+      flipAtMin: null,
+      out,
+      kind: "edge",
+      edgeMinute: entry.minute,
+      ask: entry.ask,
+      pnlPts,
+    };
+    if (
+      !state.outcomes.some((o) => o.s === outcome.s && o.w === outcome.w)
+    ) {
+      state.outcomes = [...state.outcomes, outcome].slice(-MAX_OUTCOMES);
+    }
+    notes.push({
+      symbol,
+      note: `edge window ${entry.w} finalized: ${entry.dir} ask ${entry.ask.toFixed(1)}¢, actual ${out}, paper ${pnlPts >= 0 ? "+" : ""}${pnlPts.toFixed(1)} pts`,
+    });
+  }
+  state.edgePending = pending;
+  return done;
+}
 
 /**
  * Completes scoreboard predictions for one market whose windows
@@ -735,25 +865,12 @@ export async function recordTick(
         m.marketTime != null ? nowSec - m.marketTime : Infinity;
       const fresh = feedAge <= 180;
 
-      // 1) Decide locks whose 7-minute mark has passed. Dedupe by
-      //    symbol+window; the first decision wins.
+      // 1) Evaluate the edge rule minute by minute for the
+      //    previous and current windows (first firing is the
+      //    recorded call; Brier row logged at minute 7).
       for (const w of [wallWindow - 900, wallWindow]) {
-        if (nowSec < w + HARD_CALL_ELAPSED_SEC) continue;
-        if (state.snapshots[snapshotKey(m.symbol, w)]) continue;
-        if (state.satOutDecisions?.[snapshotKey(m.symbol, w)]) continue;
-        if (
-          state.outcomes.some((o) => o.s === m.symbol && o.w === w)
-        ) {
-          continue;
-        }
-        if (
-          (state.satOutRecent ?? []).some(
-            (o) => o.s === m.symbol && o.w === w,
-          )
-        ) {
-          continue;
-        }
-        if (await snapshotHardCall(state, m, w, nowSec, notes)) {
+        if (nowSec < w + EDGE_START_ELAPSED_SEC) continue;
+        if (await evaluateEdgeWindow(state, m, w, nowSec, notes)) {
           snapshotsTaken += 1;
           changed = true;
         }
@@ -895,8 +1012,19 @@ export async function recordTick(
           note: `window ${w} finalized: ${snap.dir}→${finalDir}, actual ${out}`,
         });
       }
-      // 4) Complete scoreboard predictions whose window closed
-      //    (locked and sat-out alike).
+      // 4) Finalize fired edge calls (paper P&L) and complete
+      //    scoreboard predictions whose window closed.
+      const edgeDone = finalizeEdgePending(
+        state,
+        m.symbol,
+        candles,
+        nowSec,
+        notes,
+      );
+      if (edgeDone > 0) {
+        finalized += edgeDone;
+        changed = true;
+      }
       const notesBefore = notes.length;
       const sbDone = finalizeScoreboardPending(
         state,
@@ -915,6 +1043,17 @@ export async function recordTick(
     }
   }
 
+  // Prune stale edge-check bookkeeping.
+  if (state.edgeChecked) {
+    const wallWindow = Math.floor(nowSec / 900) * 900;
+    for (const key of Object.keys(state.edgeChecked)) {
+      const w = Number(key.slice(key.lastIndexOf(":") + 1));
+      if (Number.isFinite(w) && w < wallWindow - 7200) {
+        delete state.edgeChecked[key];
+        changed = true;
+      }
+    }
+  }
   // Prune old sat-out decision records (counts/recent list keep the
   // history); candidates only ever reach one window back.
   if (state.satOutDecisions) {

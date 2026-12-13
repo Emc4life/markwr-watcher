@@ -46,7 +46,7 @@ import {
   loadToggles,
   PastCyclesPanel,
   saveToggles,
-  StabilityPanel,
+  EdgePanel,
   type IndicatorToggles,
   type PastCycle,
 } from "./DetailPanels";
@@ -66,17 +66,17 @@ import {
   CallArea,
   dirColor,
   leanDisplayPct,
-  lockCheckInSec,
   useNowSec,
 } from "./CallArea";
 import { DonateButton, Welcome } from "./Welcome";
 import {
   accuracyByConfidence,
-  HARD_CALL_ELAPSED_SEC,
+  evaluateEdge,
   holdLine,
   kalshiSignal,
   learningNote,
   liveCandles,
+  paperLine,
   receiptLine,
   scoreboardLine,
   scorecardLine,
@@ -88,7 +88,6 @@ import {
   useSharedStats,
   type ConfirmedCall,
   type LearningState,
-  type LockStatus,
   type SharedStats,
   type StrengthBucket,
 } from "./learning";
@@ -141,7 +140,7 @@ function topReasons(a: Analysis): string[] {
  * Is this market's Kalshi contract too thin to call right now?
  * Spread is judged any time; volume only from minute 2 onward, so
  * the opening seconds (naturally quiet) don't read as thin. The
- * lock check itself is at minute 7, where both are judged.
+ * edge evaluation starts at minute 2, where both are judged.
  */
 function thinFor(
   m: MarketData,
@@ -802,6 +801,15 @@ const MarketCard = memo(function MarketCard({
         a.leanPct,
       )
     : null;
+  const sig = kalshiSignal(m);
+  const edgeNow =
+    a.ready && sig && thin == null
+      ? evaluateEdge({
+          modelProbUp: a.adjustedProbUp,
+          yesBid: sig.yesBid,
+          yesAsk: sig.yesAsk,
+        })
+      : null;
 
   return (
     <button
@@ -864,7 +872,7 @@ const MarketCard = memo(function MarketCard({
               <KalshiPills k={m.kalshi} />
             ) : (
               <>
-                <PctPills a={a} favor={display?.direction ?? null} />
+                <PctPills a={a} favor={display?.edgeDir ?? null} />
                 <div className="mt-1 text-right font-mono text-[11px] text-[var(--dim)]">
                   Our best guess — no Kalshi price right now
                 </div>
@@ -881,6 +889,7 @@ const MarketCard = memo(function MarketCard({
               stale={staleFeed}
               thin={thin}
               receipt={receipt?.sufficient ? receipt.text : null}
+              edgeNow={edgeNow}
             />
           </div>
 
@@ -1009,7 +1018,6 @@ function MarketDetail({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [candles, m],
   );
-  const lockIn = lockCheckInSec(nowSec);
   const windowStart = Math.floor(nowSec / 900) * 900;
   const elapsed = nowSec - windowStart;
   const feedAge = m.marketTime != null ? nowSec - m.marketTime : Infinity;
@@ -1019,14 +1027,21 @@ function MarketDetail({
   const closesIn = paused ? null : windowStart + 900 - nowSec;
   const dayUp = (m.dayChangePct ?? 0) >= 0;
   const lastCandle = candles[candles.length - 1];
-  const lockStatus: LockStatus =
-    lockIn != null ? "pending" : (display?.lockStatus ?? "pending");
+  const hasEdge = display?.status === "edge";
   const effDir: "up" | "down" =
-    (lockStatus === "locked"
-      ? (display?.direction ?? a.direction)
-      : a.direction) === "down"
+    (hasEdge ? (display?.edgeDir ?? a.direction) : a.direction) ===
+    "down"
       ? "down"
       : "up";
+  const sigDetail = kalshiSignal(m);
+  const edgeNow =
+    a.ready && sigDetail && thin == null
+      ? evaluateEdge({
+          modelProbUp: a.adjustedProbUp,
+          yesBid: sigDetail.yesBid,
+          yesAsk: sigDetail.yesAsk,
+        })
+      : null;
   const target = lastCandle?.o ?? null;
 
   const [timeframe, setTimeframe] = useState<Timeframe>("1m");
@@ -1094,16 +1109,12 @@ function MarketDetail({
   const defaultCount =
     effTimeframe === "1m" ? 60 : effTimeframe === "5m" ? 48 : 64;
 
-  // --- Markers + crossings, reconstructed from real history ---------------
-  // LEANING: the direction the lean pointed in the window's first
-  // minute, recomputed from the prior closed candles, the first
-  // minute's forming candle, and Kalshi's Yes level at that
-  // minute. LOCKED: the locked call as of the 7-minute lock check,
-  // recomputed the same way the shared recorder decides it — shown
-  // only when that reconstruction also locks (flip risk under 40)
-  // and this device did not sit the window out. Both markers are
-  // omitted when the history to reconstruct them is missing.
-  const { markers, crosses, lockedDir, yesAtLock } = useMemo(() => {
+  // --- Markers + crossings -------------------------------------------
+  // LEANING: direction in the window's first minute, reconstructed
+  // from prior candles + first minute bars + Yes level then.
+  // EDGE: where the recorded edge call fired this window (from
+  // on-device tracking). Omitted when history is missing.
+  const { markers, crosses } = useMemo(() => {
     const prior = candles.filter((c) => c.t < windowStart);
     const chance = detail?.chance ?? [];
     const yesStart = chance[0]?.yesOpen ?? chance[0]?.yes ?? null;
@@ -1146,8 +1157,6 @@ function MarketDetail({
     };
 
     const marks: ChartMarker[] = [];
-    let locked: "up" | "down" | null = null;
-    let yesLock: number | null = null;
 
     if (!paused && prior.length >= 30 && elapsed >= 60) {
       const f = formingAt(1);
@@ -1169,31 +1178,17 @@ function MarketDetail({
     }
     if (
       !paused &&
-      prior.length >= 30 &&
-      elapsed >= HARD_CALL_ELAPSED_SEC &&
-      display?.lockStatus !== "sat-out"
+      display?.status === "edge" &&
+      display.edgeDir &&
+      display.edgeElapsedSec != null
     ) {
-      const f = formingAt(7);
-      if (f && f.count >= 3) {
-        const sig = signalAt(windowStart + HARD_CALL_ELAPSED_SEC);
-        const call = analyze([...prior.slice(-119), f.candle], sig, {
-          secondsRemaining: 900 - HARD_CALL_ELAPSED_SEC,
-        });
-        if (
-          call.ready &&
-          call.direction !== "flat" &&
-          call.flipRisk < 40
-        ) {
-          locked = call.direction;
-          yesLock = sig?.yesPrice ?? null;
-          marks.push({
-            t: windowStart + HARD_CALL_ELAPSED_SEC,
-            dir: call.direction,
-            label: "LOCKED",
-            price: f.last.c,
-          });
-        }
-      }
+      const f = formingAt(Math.ceil(display.edgeElapsedSec / 60));
+      marks.push({
+        t: windowStart + display.edgeElapsedSec,
+        dir: display.edgeDir,
+        label: "EDGE",
+        price: f?.last.c ?? target ?? 0,
+      });
     }
 
     const cross: CrossMark[] = [];
@@ -1210,12 +1205,7 @@ function MarketDetail({
         }
       }
     }
-    return {
-      markers: marks,
-      crosses: cross,
-      lockedDir: locked,
-      yesAtLock: yesLock,
-    };
+    return { markers: marks, crosses: cross };
   }, [
     candles,
     detail,
@@ -1225,7 +1215,9 @@ function MarketDetail({
     paused,
     strike,
     target,
-    display?.lockStatus,
+    display?.status,
+    display?.edgeDir,
+    display?.edgeElapsedSec,
   ]);
 
   const lastCross = crosses[crosses.length - 1] ?? null;
@@ -1431,54 +1423,45 @@ function MarketDetail({
       ? " There's no live Kalshi price right now, so this is from the price chart only."
       : ` Kalshi market says ${Math.round(a.marketProbUp)}% Up; our chart read is ${Math.round(a.adjustedProbUp)}% Up.`;
   const weakCaution =
-    a.ready &&
-    (lockStatus === "locked"
-      ? display?.lockConf === "Weak"
-      : a.strengthLabel === "Weak")
+    a.ready && a.strengthLabel === "Weak"
       ? " This one is close to a coin flip — treat it gently."
       : "";
   const plainSentence = paused
     ? `${m.name} is paused — the market is closed right now, so there's no lean. It wakes up on its own when trading starts again.`
     : staleFeed
       ? `⚠ Stale data — the live feed for ${m.name} stopped answering, so there is no lean and no call until it reconnects. The numbers below are the last ones received, not live.`
-      : thin != null && lockStatus !== "locked"
+      : thin != null && !hasEdge
         ? `Too thin to call — ${thin === "spread" ? "the bid-ask spread is too wide" : "too few contracts have traded"} on ${m.name} right now, so we make no call this window. The lean would be ${effDir === "up" ? "UP" : "DOWN"}, ${leanPct}%, shown grayed below.${kalshiClause}`
-    : !a.ready
-      ? `Still gathering candles for ${m.name} — the read firms up after about 30 candles.`
-      : lockStatus === "pending"
-        ? `Leaning ${effDir === "up" ? "UP" : "DOWN"}, ${leanPct}%. The call locks 7 minutes in, only if flip risk is under 40.${distTxt && closesIn != null ? ` Price is ${distTxt} with ${fmtCountdown(closesIn)} left.` : ""}${kalshiClause}${weakCaution}`
-        : lockStatus === "sat-out"
-          ? `No call this window — too likely to flip. The lean is ${effDir === "up" ? "UP" : "DOWN"}, ${leanPct}%, and it keeps updating until the window ends.${distTxt && closesIn != null ? ` Price is ${distTxt} with ${fmtCountdown(closesIn)} left.` : ""}${kalshiClause}${weakCaution}`
-          : `The call locked ${effDir === "up" ? "UP" : "DOWN"} 7 minutes in — ${display?.lockConfidence ?? a.confidence}% sure, ${display?.lockConf ?? a.strengthLabel}.${distTxt && closesIn != null ? ` Price is ${distTxt} with ${fmtCountdown(closesIn)} left.` : ""}${kalshiClause}${weakCaution}`;
+        : !a.ready
+          ? `Still gathering candles for ${m.name} — the read firms up after about 30 candles.`
+          : hasEdge
+            ? `Edge call ${effDir === "up" ? "▲ UP" : "▼ DOWN"}: our model disagreed with the market by more than fees + spread + safety, so this window gets a call, logged as a paper trade at the ask. Disagreement, not proven edge.${distTxt && closesIn != null ? ` Price is ${distTxt} with ${fmtCountdown(closesIn)} left.` : ""}${kalshiClause}${weakCaution}`
+            : `Market looks right — no edge. Leaning ${effDir === "up" ? "UP" : "DOWN"}, ${leanPct}%, but our number does not beat the ask by more than fees + spread + safety, so no call.${distTxt && closesIn != null ? ` Price is ${distTxt} with ${fmtCountdown(closesIn)} left.` : ""}${kalshiClause}${weakCaution}`;
 
   const trackRecord = useMemo(() => {
     if (!a.ready) return null;
-    const bucket = (lockStatus === "locked" && display?.lockConf
-      ? display.lockConf
+    const bucket = (hasEdge && display?.conf
+      ? display.conf
       : a.strengthLabel) as StrengthBucket;
     const pctOf = (right: number, total: number) =>
       Math.round((right / total) * 100);
     const perMarketBucket =
       shared?.perMarketAccuracy?.[m.symbol]?.[bucket] ?? null;
     if (perMarketBucket && perMarketBucket.total >= 10) {
-      return `${bucket} locked calls on ${m.name} have been right ${pctOf(perMarketBucket.right, perMarketBucket.total)}% of the time (${perMarketBucket.right} of ${perMarketBucket.total} finished locked windows, from all devices).`;
+      return `${bucket} calls on ${m.name} have been right ${pctOf(perMarketBucket.right, perMarketBucket.total)}% of the time (${perMarketBucket.right} of ${perMarketBucket.total} finished windows, from all devices; eras mix during the transition).`;
     }
     const bucketAll = shared?.accuracy?.[bucket] ?? null;
     if (bucketAll && bucketAll.total >= 10) {
-      return `${bucket} locked calls across all markets have been right ${pctOf(bucketAll.right, bucketAll.total)}% of the time (${bucketAll.right} of ${bucketAll.total} finished locked windows, from all devices).`;
-    }
-    const pm = shared?.perMarket?.[m.symbol] ?? null;
-    if (pm && pm.total >= 10) {
-      return `Locked calls on ${m.name} have held to the end ${pm.held} times out of ${pm.total} finished locked windows (from all devices).`;
+      return `${bucket} calls across all markets have been right ${pctOf(bucketAll.right, bucketAll.total)}% of the time (${bucketAll.right} of ${bucketAll.total} finished windows, from all devices; eras mix during the transition).`;
     }
     const local = accuracyByConfidence(learning, bucket);
     if (local.total >= 10) {
-      return `${bucket} locked calls on this device have been right ${pctOf(local.right, local.total)}% of the time (${local.right} of ${local.total} finished windows).`;
+      return `${bucket} calls on this device have been right ${pctOf(local.right, local.total)}% of the time (${local.right} of ${local.total} finished windows).`;
     }
     const seen = shared?.total ?? learning.outcomes.length;
     return seen > 0
-      ? `Still learning — ${seen} finished locked window${seen === 1 ? "" : "s"} recorded so far. The track record shows here once there are enough to mean something.`
-      : "Still learning — no finished locked windows recorded yet. The track record shows here as windows close.";
+      ? `Still learning — ${seen} finished call${seen === 1 ? "" : "s"} recorded so far. The track record shows here once there are enough to mean something.`
+      : "Still learning — no finished calls recorded yet. The track record shows here as windows close.";
   }, [
     a.ready,
     a.strengthLabel,
@@ -1486,33 +1469,17 @@ function MarketDetail({
     learning,
     m.symbol,
     m.name,
-    lockStatus,
-    display?.lockConf,
+    hasEdge,
+    display?.conf,
   ]);
-
-  // --- Stability ------------------------------------------------------------
-  const stability =
-    lockStatus !== "locked" || paused || !a.ready
-      ? null
-      : Math.max(
-          2,
-          Math.min(
-            98,
-            Math.round(
-              (100 - a.flipRisk) * 0.75 +
-                Math.min(20, ((elapsed - HARD_CALL_ELAPSED_SEC) / 60) * 4) -
-                ((display?.lockedDir ?? lockedDir) != null &&
-                effDir !== (display?.lockedDir ?? lockedDir)
-                  ? 25
-                  : 0),
-            ),
-          ),
-        );
 
   // --- Past cycles ------------------------------------------------------------
   const pastCycles = useMemo<PastCycle[]>(() => {
     const recentMap = new Map(
       (shared?.recent?.[m.symbol] ?? []).map((r) => [r.w, r]),
+    );
+    const edgeMap = new Map(
+      (shared?.edge?.recent?.[m.symbol] ?? []).map((r) => [r.w, r]),
     );
     const localMap = new Map(
       learning.outcomes
@@ -1532,6 +1499,7 @@ function MarketDetail({
       .slice(-10)
       .reverse()
       .map((c) => {
+        const edgeRec = edgeMap.get(c.t) ?? null;
         const rec = recentMap.get(c.t) ?? localMap.get(c.t) ?? null;
         const flipAtMin = rec
           ? (rec.flipAtMin ?? detail?.flipTimes?.[String(c.t)] ?? null)
@@ -1541,43 +1509,47 @@ function MarketDetail({
           start: c.o,
           end: c.c,
           result: (c.c > c.o ? "up" : "down") as "up" | "down",
-          call: rec ? rec.first : null,
+          call: edgeRec ? edgeRec.dir : rec ? rec.first : null,
           held: rec ? rec.first === rec.final : null,
-          right: rec ? rec.first === rec.out : null,
+          right: edgeRec
+            ? edgeRec.dir === edgeRec.out
+            : rec
+              ? rec.first === rec.out
+              : null,
           flipAtMin,
-          satOut: !rec && satOutMap.has(c.t),
+          satOut: !rec && !edgeRec && satOutMap.has(c.t),
           satOutReason: satOutMap.get(c.t),
+          edgeMinute: edgeRec?.minute ?? null,
+          pnlPts: edgeRec?.pnlPts ?? null,
         };
       });
   }, [candles, windowStart, shared, learning, m.symbol, detail]);
 
   const yesNow = m.kalshi?.yesPrice ?? detail?.kalshi?.yesPrice ?? null;
-  const callSub =
-    lockStatus === "pending"
-      ? paused
-        ? "no lean while the market is closed"
-        : lockIn != null
-          ? `lock check in ${fmtCountdown(lockIn)}`
-          : "lock check due"
-      : lockStatus === "sat-out"
-        ? "no call this window — too likely to flip"
-        : yesAtLock != null && yesNow != null
-        ? `Yes was ${fmtCents(yesAtLock)} when the call locked · ${fmtCents(yesNow)} now`
-        : yesNow != null
-          ? `Yes ticket ${fmtCents(yesNow)} now`
-          : undefined;
+  const callSub = paused
+    ? "no lean while the market is closed"
+    : staleFeed
+      ? "stale data — no call"
+      : hasEdge
+        ? `paper trade at ask ${fmtCents(display?.edgeAsk ?? null)} · Yes ${fmtCents(yesNow)} now`
+        : thin != null
+          ? "too thin to call"
+          : edgeNow != null
+            ? `gap ${edgeNow.edgeAfterFeesPts.toFixed(1)} pts after fees + spread + safety`
+            : "no live ask to beat";
 
   const eventParts: string[] = [];
   if (!paused && a.ready) {
-    if (lockStatus === "locked") {
-      const dir = display?.lockedDir ?? lockedDir ?? effDir;
+    if (hasEdge && display?.edgeElapsedSec != null) {
       eventParts.push(
-        `Locked ${dir === "up" ? "Up" : "Down"} ${fmtAgoClock(windowStart + HARD_CALL_ELAPSED_SEC, nowSec)}`,
+        `Edge ${effDir === "up" ? "▲ Up" : "▼ Down"} fired ${fmtAgoClock(windowStart + display.edgeElapsedSec, nowSec)}`,
       );
-    } else if (lockStatus === "sat-out") {
-      eventParts.push("No lock — too likely to flip");
+    } else if (thin != null) {
+      eventParts.push("Too thin to call");
     } else {
-      eventParts.push(`Leaning ${effDir === "up" ? "Up" : "Down"}`);
+      eventParts.push(
+        `No edge — leaning ${effDir === "up" ? "▲ Up" : "▼ Down"}`,
+      );
     }
   }
   if (lastCross) {
@@ -1639,7 +1611,7 @@ function MarketDetail({
             <span className="font-mono text-sm font-bold text-[var(--warn)]">
               ⚠ STALE — no call
             </span>
-          ) : thin != null && lockStatus !== "locked" ? (
+          ) : thin != null && !hasEdge ? (
             <span className="font-mono text-sm font-bold text-[var(--dim)]">
               TOO THIN — no call
             </span>
@@ -1648,9 +1620,9 @@ function MarketDetail({
               className="font-mono text-sm font-bold"
               style={{ color: dirColor(effDir) }}
             >
-              {lockStatus === "locked"
-                ? `CALL: ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`
-                : `${leanPct}% ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`}
+              {hasEdge
+                ? `EDGE: ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`
+                : `no edge · ${leanPct}% ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`}
             </span>
           ) : null}
           <span className="ml-auto flex items-center gap-3 font-mono text-sm text-[var(--dim)]">
@@ -1731,6 +1703,7 @@ function MarketDetail({
           marketTime={m.marketTime}
           stale={staleFeed}
           thin={thin}
+          edgeNow={edgeNow}
         />
       </div>
 
@@ -1940,10 +1913,11 @@ function MarketDetail({
 
       <PastCyclesPanel symbol={m.symbol} cycles={pastCycles} />
 
-      <StabilityPanel
-        score={stability}
-        lockedDir={display?.lockedDir ?? lockedDir ?? effDir}
-        satOut={lockStatus === "sat-out"}
+      <EdgePanel
+        edgeNow={edgeNow}
+        display={display}
+        thin={thin}
+        elapsedSec={elapsed}
       />
 
       <BigCards
@@ -1958,13 +1932,13 @@ function MarketDetail({
             ? "PAUSED"
             : staleFeed
               ? "⚠ STALE"
-              : thin != null && lockStatus !== "locked"
+              : thin != null && !hasEdge
                 ? "TOO THIN"
                 : !a.ready
                   ? "—"
-                  : lockStatus !== "locked"
-                    ? `${leanPct}% ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`
-                    : `CALL: ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`
+                  : hasEdge
+                    ? `EDGE: ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`
+                    : `NO EDGE · ${leanPct}% ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`
         }
         callColor={paused || !a.ready ? "var(--dim)" : dirColor(effDir)}
         callSub={callSub}
@@ -1978,28 +1952,15 @@ function MarketDetail({
       >
         <h3 className="flex items-center gap-2 text-base font-bold text-[var(--text)]">
           <Activity size={17} aria-hidden />{" "}
-          {lockStatus === "locked"
-            ? "Why the call is"
-            : "Why it's leaning"}{" "}
+          {hasEdge ? "Why the edge call is" : "Why it's leaning"}{" "}
           {a.ready ? (effDir === "up" ? "UP" : "DOWN") : "coming"}
         </h3>
-        {a.ready && lockStatus === "pending" && !paused && (
+        {a.ready && !hasEdge && !paused && (
           <p className="mt-2 text-sm text-[var(--dim)]">
-            No call yet — for the first 7 minutes you get a
-            probability lean instead. At 7 minutes in
-            {lockIn != null ? ` (in ${fmtCountdown(lockIn)})` : ""},
-            the call locks only if flip risk is under 40; at 40 or
-            higher there is no call this window at all. The clues
-            below are what the lean is made from.
-          </p>
-        )}
-        {a.ready && lockStatus === "sat-out" && !paused && (
-          <p className="mt-2 text-sm text-[var(--dim)]">
-            No call this window — flip risk was{" "}
-            {display?.lockFlipRisk ?? "40 or higher"} at the 7-minute
-            check, so we sat this one out instead of locking a call
-            that was too likely to flip. The clues below are what the
-            lean is made from.
+            No edge call — our probability does not beat the ask by
+            more than fees + spread + safety, so the market looks
+            right and we stay quiet. The clues below are what our
+            number is made from.
           </p>
         )}
         {a.ready && a.kalshiDirection != null && (
@@ -2145,8 +2106,8 @@ function MarketDetail({
               return (
                 <p key={b} className="mt-1 text-sm text-[var(--dim)]">
                   {s.total >= 3
-                    ? `${b} locked calls have been right ${s.right} out of ${s.total} times.`
-                    : `${b} locked calls: not enough yet — ${s.total} finished so far.`}
+                    ? `${b} calls have been right ${s.right} out of ${s.total} times.`
+                    : `${b} calls: not enough yet — ${s.total} finished so far.`}
                 </p>
               );
             })
@@ -2163,8 +2124,8 @@ function MarketDetail({
               return (
                 <p key={b} className="mt-1 text-sm text-[var(--dim)]">
                   {s.total >= 3
-                    ? `${b} locked calls have been right ${s.right} out of ${s.total} times.`
-                    : `${b} locked calls: not enough yet — ${s.total} finished so far.`}
+                    ? `${b} calls have been right ${s.right} out of ${s.total} times.`
+                    : `${b} calls: not enough yet — ${s.total} finished so far.`}
                 </p>
               );
             })
@@ -2172,7 +2133,7 @@ function MarketDetail({
         </div>
       </section>
 
-      {(lockStatus === "locked" || elapsed >= 600) &&
+      {(hasEdge || elapsed >= 600) &&
         !paused &&
         a.underlyingDirection === "down" && (
         <section
@@ -2237,7 +2198,7 @@ function MarketDetail({
         </section>
       )}
 
-      {(lockStatus === "locked" || elapsed >= 600) &&
+      {(hasEdge || elapsed >= 600) &&
         !paused &&
         a.underlyingDirection === "up" && (
         <section
@@ -2263,16 +2224,15 @@ function MarketDetail({
       <p className="mt-4 font-mono text-xs text-[var(--dim)]">
         Prices come from Yahoo Finance. Kalshi prices, odds, volume
         and the order book come from Kalshi. Everything refreshes
-        every 10 seconds. You get a probability lean from the start
-        of each 15 minutes; 7 minutes in, the call locks only if
-        flip risk is under 40 — at 40 or higher there is no call
-        that window at all. The lean and the call start from
-        Kalshi's Yes price — the market's probability of UP — with
-        our chart read adjusting it by at most 10 points for the
-        price trend. The LEANING
+        every 10 seconds. Two numbers: what the market thinks and
+        what we think. A call happens only when our number beats
+        the ask by more than fees + spread + safety (from minute
+        2); otherwise the market looks right and there is no call.
+        Our number starts from Kalshi's Yes midpoint — the
+        market's probability of UP — with our chart read adjusting
+        it by at most 10 points for the price trend. The LEANING
         marker shows which way the lean pointed in the first
-        minute; LOCKED shows the call as it stood when it locked
-        (no marker when the window sat out). Last trade {fmtTimeSec(m.marketTime)} · numbers as
+        minute; EDGE shows where an edge call fired. Last trade {fmtTimeSec(m.marketTime)} · numbers as
         of {m.asOf ? fmtTimeSec(Date.parse(m.asOf) / 1000) : "—"}.
         This is a reading of the charts, not financial advice.
       </p>
@@ -2563,18 +2523,23 @@ export function App() {
               this 15 minutes — the Yes price and 100 minus it —
               refreshing every 10 seconds; when no Kalshi bet is open
               they show our best guess instead and say so. Each card
-              shows a probability lean from the start of the window —
-              like "68% chance this ends UP". Seven minutes in, the
-              call locks UP or DOWN only if flip risk is under 40 —
-              at 40 or higher there is no call that window at all,
-              just the lean. Both start from Kalshi's Yes price —
-              the market's probability of UP — with our chart read
-              adjusting it by at most 10 points for the price trend.
-              Prices: Yahoo Finance and Kalshi. Calls are a reading of
-              the charts, not financial advice.
+              shows two numbers — what the market thinks and what we
+              think. A call happens only when our number beats the
+              price you'd pay (the ask) by more than Kalshi's fee +
+              the spread + a safety margin; most windows the honest
+              answer is "market looks right — no edge". Edge calls
+              are logged as paper trades and scored in public below.
+              Our number starts from Kalshi's Yes midpoint — the
+              market's probability of UP — adjusted by at most 10
+              points for the price trend. Prices: Yahoo Finance and
+              Kalshi. Educational tool — not financial advice; trade
+              responsibly.
             </p>
             <p className="mt-3 text-center font-mono text-xs text-[var(--dim)]">
               Educational tool — not financial advice.
+            </p>
+            <p className="mt-2 text-center font-mono text-xs text-[var(--dim)]">
+              {paperLine(shared)}
             </p>
             <p className="mt-2 text-center font-mono text-xs text-[var(--dim)]">
               {scoreboardLine(shared)}

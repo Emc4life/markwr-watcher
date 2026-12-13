@@ -54,8 +54,8 @@ const STEPS: Step[] = [
   },
   {
     icon: Clock,
-    title: "The lean, then the call",
-    body: "For the first 7 minutes of each window, every card shows a probability lean — like \"68% chance this ends UP\" — which is our number, next to the market's. Seven minutes in comes the lock check: if flip risk is under 40, you get one plain call, CALL: UP or CALL: DOWN, locked for the rest of the window. If flip risk is 40 or higher — or the contract is too thin to trust — there is no call that window at all, just the lean. Either way, the flip warning shows whenever flip risk is high, and the scoreboard at the bottom keeps honest score of our number against the market's.",
+    title: "Mostly, no call — and that's the point",
+    body: "A call happens only when our number beats the price you'd actually pay (the ask) by more than Kalshi's fee + the spread + a safety margin. Most windows the honest answer is \"Market looks right — no edge\", with both numbers still showing. When our model does disagree enough to speak, the card says EDGE: UP or EDGE: DOWN, and that call is logged as a paper trade at the ask. Disagreement is not proven edge — backtests say beating the market price is hard — so the paper-trading scoreboard at the bottom keeps the receipts in public.",
   },
   {
     icon: MousePointerClick,
@@ -70,7 +70,7 @@ const STEPS: Step[] = [
   {
     icon: Heart,
     title: "One last thing",
-    body: "Market Watcher is a free educational tool. It shows you how to read the markets — it is not financial advice, and it never tells you what to buy or sell.",
+    body: "Market Watcher is a free educational tool. It shows you how to read the markets — it is not financial advice, and it never tells you what to buy or sell. Trade responsibly.",
   },
 ];
 

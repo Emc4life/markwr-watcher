@@ -1,5 +1,5 @@
 // Detail-view chart: candles with toggleable indicator overlays,
-// the strike line with crossed-strike diamonds, LEANING / LOCKED
+// the strike line with crossed-strike diamonds, LEANING / EDGE
 // markers, previous-window result + NOW labels, a window progress
 // bar, and stacked sub-panels (RSI, MACD, Kalshi chance, volume…)
 // that share the candle x-axis so everything stays aligned through
@@ -29,7 +29,7 @@ const MIN_COUNT = 6;
 export interface ChartMarker {
   t: number; // epoch seconds the marker stands at
   dir: "up" | "down";
-  label: string; // "LEANING" | "LOCKED"
+  label: string; // "LEANING" | "EDGE"
   price: number; // price the marker pins to
 }
 
@@ -740,7 +740,7 @@ export const DetailChart = memo(function DetailChart(props: Props) {
             </g>
           )}
 
-          {/* LEANING / LOCKED markers */}
+          {/* LEANING / EDGE markers */}
           {markers.map((mk, i) => {
             const x = xAtTime(mk.t);
             if (x < 24 || x > plotW - 4) return null;

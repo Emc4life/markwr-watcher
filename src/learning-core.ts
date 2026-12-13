@@ -20,17 +20,18 @@ export type FlipBucket = "low" | "medium" | "high";
 export interface WindowOutcome {
   s: string; // market symbol
   w: number; // window start, epoch seconds
-  first: CallDir; // locked-call direction (locked 7 minutes into the window)
+  first: CallDir; // call direction (edge call, or legacy locked call)
   final: CallDir; // call direction at the close
-  conf: StrengthBucket; // confidence bucket at the lock
-  flip: FlipBucket; // flip-risk bucket at the lock
-  flips: number; // confirmed flips after the lock
-  // First minute mark after the lock (8..15) where the reconstructed
-  // direction differed from the locked direction. Null when it never
-  // flipped or the minute cannot be reconstructed honestly. Older
-  // outcomes may not carry the field.
+  conf: StrengthBucket; // confidence bucket at the call
+  flip: FlipBucket; // flip-risk bucket at the call
+  flips: number; // confirmed flips after the call (legacy locked era)
   flipAtMin?: number | null;
   out: CallDir; // actual outcome: closed candle's close vs its open
+  // Edge-era fields (absent on legacy locked-call outcomes):
+  kind?: "edge" | "locked";
+  edgeMinute?: number; // minute into the window the edge rule fired
+  ask?: number; // price paid on paper, cents
+  pnlPts?: number; // paper P&L per contract, points, after fees
 }
 
 export interface SatOutWindow {
@@ -45,18 +46,20 @@ export interface LearningState {
   satOuts?: SatOutWindow[];
 }
 
-export type LockStatus = "pending" | "locked" | "sat-out";
+/** Edge-era call state for one market's current window. */
+export type CallStatus = "watching" | "edge";
 
 export interface ConfirmedCall {
-  direction: CallDir | null;
-  flipFrom: CallDir | null;
-  flipAt: number | null; // epoch seconds the confirmed flip happened
-  lockStatus: LockStatus;
-  lockedDir: CallDir | null;
-  lockConf: StrengthBucket | null;
-  lockConfidence: number | null;
-  lockFlipRisk: number | null;
-  lockReason?: "flip" | "thin" | null; // why sat out, when sat out
+  status: CallStatus;
+  /** The recorded edge call, once the rule has fired this window. */
+  edgeDir: CallDir | null;
+  edgeElapsedSec: number | null; // when it fired, seconds into window
+  edgeAsk: number | null; // cents paid on paper
+  edgeAfterFeesPts: number | null; // edge left after fees+spread+safety
+  modelProbUpAtCall: number | null;
+  marketProbUpAtCall: number | null;
+  conf: StrengthBucket | null;
+  flipRiskAtCall: number | null;
 }
 
 export function flipBucket(flipRisk: number): FlipBucket {
@@ -76,12 +79,12 @@ export const LOCK_FLIP_RISK_THRESHOLD = 40;
 export function decideLock(
   elapsedSec: number,
   flipRisk: number,
-): LockStatus {
+): "pending" | "locked" | "sat-out" {
   if (elapsedSec < HARD_CALL_ELAPSED_SEC) return "pending";
   return flipRisk < LOCK_FLIP_RISK_THRESHOLD ? "locked" : "sat-out";
 }
 
-/** True once the 7-minute lock check is due in this window. */
+/** Legacy lock-era helper (tests/history only; edge calls replaced it). */
 export function isCallLive(nowSec: number): boolean {
   const elapsed = nowSec - Math.floor(nowSec / 900) * 900;
   return elapsed >= HARD_CALL_ELAPSED_SEC && elapsed < 900;
@@ -186,7 +189,7 @@ export function holdLine(
 ): string | null {
   const { held, total } = holdStats(state, symbol);
   if (total < MIN_SAMPLES) return null;
-  return `Locked calls like this one have held ${held} time${held === 1 ? "" : "s"} out of ${total}.`;
+  return `Calls like this one have held ${held} time${held === 1 ? "" : "s"} out of ${total}.`;
 }
 
 /** Shown while a market has only 1–2 finished windows: the app is
@@ -222,7 +225,7 @@ export function scorecardLine(state: LearningState): string | null {
   if (total === 0) return null;
   const flipped = total - held;
   const satOut = state.satOuts?.length ?? 0;
-  return `So far on this device: ${total} locked call${total === 1 ? "" : "s"} finished — ${held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}. Note: calls before Dec 13, 2026 followed the Yes price's movement; since then they start from the Yes price level (the market's probability), so the track record mixes both during the transition.`;
+  return `So far on this device: ${total} call${total === 1 ? "" : "s"} finished — ${held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}. Note: eras — before Dec 13, 2026 calls followed the Yes price's movement; then level-based locked calls; since Dec 13, 2026 edge-only calls (speak only when our probability beats the ask by more than fees + spread + safety). The track record mixes eras during the transition.`;
 }
 
 // --- Shared (server-side) stats --------------------------------------
@@ -271,6 +274,33 @@ export interface SharedStats {
   // our probability vs Kalshi's price at the 7-minute check,
   // Brier-scored over finished windows since 2026-12-13.
   scoreboard?: ScoreboardSummary;
+  // Edge-era calls + paper trading (additive):
+  edge?: EdgeSummary;
+  noEdge?: number; // windows where the edge rule never fired
+}
+
+export interface EdgeCallRecord {
+  s: string;
+  w: number;
+  dir: CallDir;
+  minute: number; // minute into the window the rule fired
+  modelProbUp: number;
+  marketProbUp: number;
+  ask: number; // cents
+  edgeAfterFeesPts: number;
+  out: CallDir;
+  pnlPts: number; // per contract, after fees
+}
+
+export interface EdgeSummary {
+  calls: number;
+  wins: number;
+  pnlPts: number; // cumulative paper P&L, points per contract summed
+  perMarket: Record<
+    string,
+    { calls: number; wins: number; pnlPts: number }
+  >;
+  recent: Record<string, EdgeCallRecord[]>; // newest last, per market
 }
 
 /** Fetch the shared aggregates; null when the store is unconfigured,
@@ -310,7 +340,7 @@ export function sharedHoldLine(
   if (!stats) return null;
   const s = stats.perMarket[symbol];
   if (!s || s.total < MIN_SAMPLES) return null;
-  return `Locked calls like this one have held ${s.held} time${s.held === 1 ? "" : "s"} out of ${s.total} (from all devices).`;
+  return `Calls like this one have held ${s.held} time${s.held === 1 ? "" : "s"} out of ${s.total} (from all devices).`;
 }
 
 /** Shared scorecard line — null until the shared store has any outcome. */
@@ -318,7 +348,7 @@ export function sharedScorecardLine(stats: SharedStats | null): string | null {
   if (!stats || stats.total === 0) return null;
   const flipped = stats.total - stats.held;
   const satOut = stats.satOut ?? 0;
-  return `Shared learning: ${stats.total} locked call${stats.total === 1 ? "" : "s"} finished — ${stats.held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}. Note: calls before Dec 13, 2026 followed the Yes price's movement; since then they start from the Yes price level (the market's probability), so the track record mixes both during the transition.`;
+  return `Shared learning: ${stats.total} locked call${stats.total === 1 ? "" : "s"} finished — ${stats.held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}. Note: eras — before Dec 13, 2026 calls followed the Yes price's movement; then level-based locked calls; since Dec 13, 2026 edge-only calls (speak only when our probability beats the ask by more than fees + spread + safety). The track record mixes eras during the transition.`;
 }
 
 /** Shared accuracy for one confidence bucket — null when no shared stats. */
@@ -346,7 +376,7 @@ export interface ScoreboardRow {
   modelProbUp: number; // our adjusted probability of UP at the check, percent 0..100
   marketProbUp: number; // Kalshi Yes price at the check, percent 0..100
   modelVersion: string;
-  decision: "locked" | "sat-out";
+  decision: "edge" | "no-edge" | "locked" | "sat-out"; // last two: legacy lock era
   flipRisk: number; // flip risk at the check
   out: CallDir; // actual outcome
 }
@@ -507,6 +537,130 @@ export function receiptLine(
     text: `Receipts: when we said ${range} ${side}, it ended ${side} ${Math.round(happened)}% of the time, out of ${n} finished windows.`,
     sufficient: true,
   };
+}
+
+// --- Edge-only calls ---------------------------------------------------
+// Elisabeth's decision 2026-12-13: a call is made only when our
+// model probability beats the price you'd actually pay (the ask)
+// by more than Kalshi's taker fee + the spread + a safety margin.
+// Most windows the honest answer is "market looks right — no
+// edge". Backtest context (2026-12-13): nothing we tested beats
+// the market price, so the buffer stays conservative and edge
+// calls mean "our model disagrees enough to speak", NOT proven
+// edge — the paper P&L below shows the truth over time.
+//
+// Fee: Kalshi taker fee = 0.07 * P * (1-P) dollars per contract
+// (fee schedule effective July 7, 2026, multiplier M=1 default;
+// verified against kalshi.com/docs/kalshi-fee-schedule.pdf). In
+// probability points: feePts = 7 * p * (1-p), p = ask/100, max
+// 1.75 points at a 50¢ ask.
+// Buffer = feePts(ask) + spreadCents + EDGE_SAFETY_PTS (2).
+// The ask already sits half a spread above the midpoint, so
+// adding the full spread is deliberately conservative.
+// Rule: modelProb - ask > buffer (strictly greater).
+// Evaluated from minute 2 (opening noise) to the close; the first
+// firing is the window's recorded call.
+export const EDGE_SAFETY_PTS = 2;
+export const EDGE_START_ELAPSED_SEC = 120;
+
+export function kalshiFeePts(priceCents: number): number {
+  const p = Math.max(0, Math.min(100, priceCents)) / 100;
+  return 7 * p * (1 - p);
+}
+
+export interface EdgeEvaluation {
+  dir: CallDir; // side with the larger edge (may not fire)
+  ask: number; // cents you'd pay for that side
+  feePts: number;
+  spreadPts: number;
+  bufferPts: number; // fee + spread + safety
+  edgeAfterFeesPts: number; // model - ask - buffer; >0 fires
+  fires: boolean;
+}
+
+/**
+ * Evaluate the edge rule. Null when there is no two-sided book —
+ * without a real ask there is no price you'd pay, so no edge call
+ * can be priced honestly.
+ */
+export function evaluateEdge(args: {
+  modelProbUp: number;
+  yesBid: number | null | undefined;
+  yesAsk: number | null | undefined;
+}): EdgeEvaluation | null {
+  const { modelProbUp, yesBid, yesAsk } = args;
+  if (
+    yesBid == null ||
+    yesAsk == null ||
+    yesBid <= 0 ||
+    yesAsk <= 0 ||
+    yesAsk < yesBid ||
+    yesAsk >= 100 ||
+    yesBid >= 100
+  ) {
+    return null;
+  }
+  const spreadPts = yesAsk - yesBid;
+  const upAsk = yesAsk;
+  const downAsk = 100 - yesBid;
+  const upEdge = modelProbUp - upAsk;
+  const downEdge = 100 - modelProbUp - downAsk;
+  const dir: CallDir = upEdge >= downEdge ? "up" : "down";
+  const ask = dir === "up" ? upAsk : downAsk;
+  const rawEdge = dir === "up" ? upEdge : downEdge;
+  const feePts = kalshiFeePts(ask);
+  const bufferPts = feePts + spreadPts + EDGE_SAFETY_PTS;
+  const edgeAfterFeesPts = rawEdge - bufferPts;
+  return {
+    dir,
+    ask,
+    feePts,
+    spreadPts,
+    bufferPts,
+    edgeAfterFeesPts,
+    fires: edgeAfterFeesPts > 0,
+  };
+}
+
+/** Paper P&L per contract in points: buy at ask, settle 100/0, minus fee. */
+export function paperPnlPts(args: {
+  dir: CallDir;
+  ask: number;
+  out: CallDir;
+}): number {
+  const payout = args.dir === args.out ? 100 : 0;
+  return payout - args.ask - kalshiFeePts(args.ask);
+}
+
+export function edgeSummary(rows: EdgeCallRecord[]): EdgeSummary {
+  const perMarket: EdgeSummary["perMarket"] = {};
+  const recent: EdgeSummary["recent"] = {};
+  let wins = 0;
+  let pnlPts = 0;
+  for (const r of rows) {
+    const win = r.dir === r.out;
+    if (win) wins += 1;
+    pnlPts += r.pnlPts;
+    const pm = perMarket[r.s] ?? { calls: 0, wins: 0, pnlPts: 0 };
+    pm.calls += 1;
+    if (win) pm.wins += 1;
+    pm.pnlPts += r.pnlPts;
+    perMarket[r.s] = pm;
+    const list = recent[r.s] ?? [];
+    list.push(r);
+    recent[r.s] = list.slice(-12);
+  }
+  return { calls: rows.length, wins, pnlPts, perMarket, recent };
+}
+
+/** Plain-words paper-trading line. Honest about sample size. */
+export function paperLine(stats: SharedStats | null): string {
+  const e = stats?.edge;
+  if (!e || e.calls === 0) {
+    return "Paper trading: no edge calls yet. When our model disagrees with the market by more than fees + spread + safety, we log a paper trade at the ask and keep score here — backtests say beating the market is hard, so this number has to earn trust.";
+  }
+  const pnl = `${e.pnlPts >= 0 ? "+" : "−"}${Math.abs(e.pnlPts).toFixed(1)} points`;
+  return `Paper trading edge calls: ${e.calls} call${e.calls === 1 ? "" : "s"}, ${e.wins} right, ${pnl} total after fees (1 contract each). ${e.calls < 100 ? "Still a small sample — this only means something after a few hundred calls." : ""}`.trim();
 }
 
 // Re-exported types so the recorder can work with the same shapes

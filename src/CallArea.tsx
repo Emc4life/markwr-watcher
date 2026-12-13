@@ -1,8 +1,11 @@
 // The call block shown on every card and at the top of the detail
-// view: probability lean for the first 7 minutes, then the locked
-// CALL — or the lean plus "No call this window — too likely to
-// flip" when the window sat out at the lock check. The flip
-// warning shows in every phase whenever flip risk is elevated.
+// view, edge-era: both numbers always (what the market thinks vs
+// what we think), and a call ONLY when our model probability beats
+// the ask by more than fees + spread + safety. Most windows the
+// honest state is "Market looks right — no edge". Edge calls mean
+// our model disagrees enough to speak — not proven edge; the
+// paper-trading scoreboard keeps the receipts. The flip warning
+// shows whenever flip risk is elevated, as information.
 
 import { useEffect, useState } from "react";
 import {
@@ -14,11 +17,11 @@ import {
 } from "lucide-react";
 import type { Analysis } from "./analysis";
 import {
-  HARD_CALL_ELAPSED_SEC,
+  EDGE_START_ELAPSED_SEC,
   type ConfirmedCall,
-  type LockStatus,
+  type EdgeEvaluation,
 } from "./learning";
-import { fmtAgo, fmtCents, fmtCountdown } from "./format";
+import { fmtCents, fmtCountdown } from "./format";
 
 const UP = "var(--up)";
 const DOWN = "var(--down)";
@@ -53,44 +56,27 @@ export function DirIcon({
   return <Minus size={size} aria-hidden />;
 }
 
-/**
- * Seconds until the 7-minute lock check for the current window, or
- * null once the check is due. Before it, the card shows a
- * probability lean; at the check the call locks only if flip risk
- * is under 40 — otherwise there is no call that window at all.
- */
-export function lockCheckInSec(nowSec: number): number | null {
-  const elapsed = nowSec - Math.floor(nowSec / 900) * 900;
-  return elapsed < HARD_CALL_ELAPSED_SEC
-    ? HARD_CALL_ELAPSED_SEC - elapsed
-    : null;
-}
-
-/**
- * The lean percentage to display: the adjusted probability of the
- * lean side (Kalshi market probability + capped trend edge). No
- * early-window damping — the market price is a real probability
- * from the first minute.
- */
+/** The lean percentage: adjusted probability of the lean side. */
 export function leanDisplayPct(a: Analysis, _nowSec: number): number {
   return a.leanPct;
 }
 
-/** Both numbers, plainly: market probability vs our chart read. */
+/** Both numbers, plainly: what the market thinks vs what we think. */
 export function ProbLine({ a }: { a: Analysis }) {
   if (!a.ready) return null;
   if (a.marketProbUp == null) {
     return (
       <p className="mt-1.5 text-xs text-[var(--dim)]">
         No live Kalshi price right now — this read is from the price
-        chart only ({Math.round(a.adjustedProbUp)}% Up).
+        chart only ({Math.round(a.adjustedProbUp)}% Up), so no edge
+        call can be priced.
       </p>
     );
   }
   return (
     <p className="mt-1.5 text-xs text-[var(--dim)]">
-      Kalshi market says {Math.round(a.marketProbUp)}% Up · our
-      chart read {Math.round(a.adjustedProbUp)}% Up
+      Market thinks {Math.round(a.marketProbUp)}% Up · we think{" "}
+      {Math.round(a.adjustedProbUp)}% Up
       {a.kalshiYesChange != null && Math.abs(a.kalshiYesChange) >= 0.5
         ? ` · Yes ${fmtCents(a.kalshiYesStart)} → ${fmtCents(a.kalshiYesPrice)} this 15 min`
         : ""}
@@ -98,54 +84,43 @@ export function ProbLine({ a }: { a: Analysis }) {
   );
 }
 
+function badgeStyle(big: boolean): string {
+  return `flex items-center gap-2 rounded-lg font-mono font-bold transition-colors duration-500 ${
+    big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
+  }`;
+}
+
 function CallBadge({
   a,
   big = false,
-  lockStatus = "pending",
   leanPct = 50,
   paused = false,
   stale = false,
   thin = null,
-  dir = null,
-  lockConfidence = null,
+  display = null,
+  edgeNow = null,
+  elapsedSec = 0,
 }: {
   a: Analysis;
   big?: boolean;
-  /**
-   * The window's lock decision. Pending (before the 7-minute check)
-   * and sat-out (flip risk was 40+ at the check — no call this
-   * window) show the probability lean; locked shows the CALL.
-   */
-  lockStatus?: LockStatus;
-  /** The lean percentage to display (already damped for early readings). */
   leanPct?: number;
-  /** Feed is paused (market closed): no lean or call on a paused feed. */
   paused?: boolean;
-  /** Feed is stale (not answering): block the call loudly. */
   stale?: boolean;
-  /** Market too thin to call right now (wide spread / low volume). */
   thin?: "spread" | "volume" | null;
-  /**
-   * The confirmed (displayed) call direction, from on-device
-   * learning. Once locked, the badge shows this — it only changes
-   * after the new direction shows up on 2 polls in a row — instead
-   * of the raw direction, which can flip on one wobbly reading.
-   */
-  dir?: "up" | "down" | null;
-  /** Confidence frozen at the lock, shown on the CALL badge. */
-  lockConfidence?: number | null;
+  /** The recorded edge call for this window, once it fired. */
+  display?: ConfirmedCall | null;
+  /** Live edge evaluation right now (for the no-edge gap). */
+  edgeNow?: EdgeEvaluation | null;
+  elapsedSec?: number;
 }) {
   if (stale && !paused) {
     return (
       <div
         role="alert"
-        className={`flex items-center gap-2 rounded-lg font-mono font-bold ${
-          big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
-        }`}
+        className={badgeStyle(big)}
         style={{
           color: "var(--warn)",
-          background:
-            "color-mix(in srgb, var(--warn) 16%, transparent)",
+          background: "color-mix(in srgb, var(--warn) 16%, transparent)",
           border: "2px solid var(--warn)",
         }}
       >
@@ -154,47 +129,15 @@ function CallBadge({
       </div>
     );
   }
-  if (a.ready && thin != null && lockStatus !== "locked" && !paused) {
-    const leanDir = a.direction === "down" ? "down" : "up";
-    return (
-      <div
-        className={`rounded-lg font-mono font-bold ${
-          big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
-        }`}
-        style={{
-          color: "var(--dim)",
-          background:
-            "color-mix(in srgb, var(--dim) 10%, transparent)",
-          border:
-            "1px dashed color-mix(in srgb, var(--dim) 55%, transparent)",
-        }}
-        aria-live="off"
-      >
-        <div className="flex items-center gap-2">
-          <TriangleAlert size={big ? 24 : 17} aria-hidden />
-          <span>
-            Too thin to call —{" "}
-            {thin === "spread" ? "wide spread" : "low volume"}
-          </span>
-        </div>
-        <div className="mt-1 font-sans text-xs font-normal opacity-75">
-          Lean would be {leanPct}% {leanDir === "up" ? "▲ UP" : "▼ DOWN"},
-          but almost nobody is trading this contract, so we make no
-          call.
-        </div>
-      </div>
-    );
-  }
   if (a.ready && paused) {
     return (
       <div
-        className={`flex items-center gap-2 rounded-lg font-mono font-bold transition-colors duration-500 ${
-          big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
-        }`}
+        className={badgeStyle(big)}
         style={{
           color: "var(--dim)",
           background: "color-mix(in srgb, var(--dim) 10%, transparent)",
-          border: "1px dashed color-mix(in srgb, var(--dim) 45%, transparent)",
+          border:
+            "1px dashed color-mix(in srgb, var(--dim) 45%, transparent)",
         }}
         aria-live="off"
       >
@@ -206,145 +149,137 @@ function CallBadge({
       </div>
     );
   }
-  if (a.ready && lockStatus !== "locked") {
-    // The probability lean: the side the call would take right now,
-    // as one plain percentage. Dashed border = not a locked call.
-    const leanDir = a.direction === "down" ? "down" : "up";
+  if (!a.ready) {
     return (
       <div
-        className={`flex items-center gap-2 rounded-lg font-mono font-bold transition-colors duration-500 ${
-          big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
-        }`}
+        className={badgeStyle(big)}
         style={{
-          color: dirColor(leanDir),
-          background: `color-mix(in srgb, ${dirColor(leanDir)} 10%, transparent)`,
-          border: `1px dashed color-mix(in srgb, ${dirColor(leanDir)} 55%, transparent)`,
+          color: "var(--dim)",
+          background: "color-mix(in srgb, var(--dim) 10%, transparent)",
+          border:
+            "1px dashed color-mix(in srgb, var(--dim) 45%, transparent)",
         }}
-        aria-live="off"
       >
-        <DirIcon d={leanDir} size={big ? 26 : 18} />
-        <span>
-          {leanPct}% chance this ends{" "}
-          {leanDir === "up" ? "▲ UP" : "▼ DOWN"}
-        </span>
-        <span className="ml-auto font-sans text-xs font-normal opacity-80">
-          lean
-        </span>
+        <Activity size={big ? 24 : 17} aria-hidden />
+        <span>Still gathering candles…</span>
       </div>
     );
   }
-  const label = !a.ready
-    ? "Still gathering candles…"
-    : (dir ?? a.direction) === "up"
-      ? "CALL: ▲ UP"
-      : "CALL: ▼ DOWN";
-  const shownDir = dir ?? a.direction;
-  const conf = lockConfidence ?? a.confidence;
+  // The recorded edge call stands for the window.
+  if (display?.status === "edge" && display.edgeDir) {
+    const dir = display.edgeDir;
+    const modelSide =
+      display.modelProbUpAtCall != null
+        ? Math.round(
+            dir === "up"
+              ? display.modelProbUpAtCall
+              : 100 - display.modelProbUpAtCall,
+          )
+        : null;
+    return (
+      <div
+        className={badgeStyle(big)}
+        style={{
+          color: dirColor(dir),
+          background: `color-mix(in srgb, ${dirColor(dir)} 14%, transparent)`,
+          border: `1px solid color-mix(in srgb, ${dirColor(dir)} 45%, transparent)`,
+        }}
+        aria-live="off"
+      >
+        <DirIcon d={dir} size={big ? 26 : 18} />
+        <span>
+          EDGE: {dir === "up" ? "▲ UP" : "▼ DOWN"}
+          {modelSide != null && display.edgeAsk != null
+            ? ` — our ${modelSide}% vs ask ${fmtCents(display.edgeAsk)}`
+            : ""}
+        </span>
+        {display.edgeAfterFeesPts != null && (
+          <span className="ml-auto font-sans text-xs font-normal opacity-90">
+            edge +{display.edgeAfterFeesPts.toFixed(1)} after fees
+          </span>
+        )}
+      </div>
+    );
+  }
+  if (thin != null) {
+    const leanDir = a.direction === "down" ? "down" : "up";
+    return (
+      <div
+        className={`rounded-lg font-mono font-bold ${
+          big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
+        }`}
+        style={{
+          color: "var(--dim)",
+          background: "color-mix(in srgb, var(--dim) 10%, transparent)",
+          border:
+            "1px dashed color-mix(in srgb, var(--dim) 55%, transparent)",
+        }}
+        aria-live="off"
+      >
+        <div className="flex items-center gap-2">
+          <TriangleAlert size={big ? 24 : 17} aria-hidden />
+          <span>
+            Too thin to call — {thin === "spread" ? "wide spread" : "low volume"}
+          </span>
+        </div>
+        <div className="mt-1 font-sans text-xs font-normal opacity-75">
+          Lean would be {leanPct}% {leanDir === "up" ? "▲ UP" : "▼ DOWN"},
+          but almost nobody is trading this contract, so we make no
+          call.
+        </div>
+      </div>
+    );
+  }
+  // No edge (yet): the lean, plainly labeled as no call.
+  const leanDir = a.direction === "down" ? "down" : "up";
   return (
     <div
-      className={`flex items-center gap-2 rounded-lg font-mono font-bold transition-colors duration-500 ${
-        big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
-      }`}
+      className={badgeStyle(big)}
       style={{
-        color: dirColor(shownDir),
-        background: `color-mix(in srgb, ${dirColor(shownDir)} 14%, transparent)`,
-        border: `1px solid color-mix(in srgb, ${dirColor(shownDir)} 45%, transparent)`,
+        color: "var(--dim)",
+        background: "color-mix(in srgb, var(--dim) 8%, transparent)",
+        border:
+          "1px dashed color-mix(in srgb, var(--dim) 45%, transparent)",
       }}
+      aria-live="off"
     >
-      <DirIcon d={shownDir} size={big ? 26 : 18} />
-      <span>{label}</span>
-      {a.ready && (
-        <span className="ml-auto font-semibold opacity-90">
-          {conf}% sure
-        </span>
-      )}
+      <DirIcon d={leanDir} size={big ? 26 : 18} />
+      <span>
+        {elapsedSec < EDGE_START_ELAPSED_SEC
+          ? `Watching — edge checks start at minute 2`
+          : "Market looks right — no edge"}
+      </span>
+      <span className="ml-auto font-sans text-xs font-normal opacity-80">
+        lean {leanPct}% {leanDir === "up" ? "▲ UP" : "▼ DOWN"}
+        {edgeNow != null && elapsedSec >= EDGE_START_ELAPSED_SEC
+          ? ` · gap ${edgeNow.edgeAfterFeesPts.toFixed(1)}`
+          : ""}
+      </span>
     </div>
   );
 }
 
 /**
- * The flip warning, in plain words. It shows whenever flip risk is
- * elevated (40 or higher) — in every phase, whether the call locks
- * or not: during the lean, after a lock, and in sat-out windows.
- * The card gives ONE answer; this line only says how steady it is.
- * The opposite direction is named only as the thing that might
- * happen, never as an alternative call. Renders nothing when the
- * reading looks steady.
+ * The flip warning, in plain words, whenever flip risk is elevated
+ * (40+). Information only — it never creates or cancels a call.
  */
-function FlipWarning({
-  a,
-  nowSec,
-  display = null,
-  lockStatus = "pending",
-}: {
-  a: Analysis;
-  nowSec: number;
-  /**
-   * The confirmed (displayed) call, from on-device learning. The
-   * just-flipped warning only shows after a CONFIRMED flip — one
-   * that held for 2 polls in a row — and only for 5 minutes after
-   * it, so "just flipped" never goes stale.
-   */
-  display?: ConfirmedCall | null;
-  lockStatus?: LockStatus;
-}) {
-  if (!a.ready) return null;
-  const effDir = display?.direction ?? a.direction;
-  if (
-    lockStatus === "locked" &&
-    display &&
-    display.flipFrom != null &&
-    display.flipAt != null &&
-    display.direction != null &&
-    display.flipFrom !== display.direction &&
-    nowSec - display.flipAt < 300
-  ) {
-    return (
-      <p
-        className="mt-2 flex items-start gap-1.5 text-sm font-medium"
-        style={{ color: WARN }}
-      >
-        <TriangleAlert size={15} className="mt-0.5 shrink-0" aria-hidden />
-        <span>
-          Careful — the call just flipped from{" "}
-          {display.flipFrom === "up" ? "UP" : "DOWN"} to{" "}
-          {display.direction === "up" ? "UP" : "DOWN"}{" "}
-          {fmtAgo(display.flipAt, nowSec)}. Let it settle before you
-          trust it.
-        </span>
-      </p>
-    );
-  }
-  if (a.flipRisk >= 40) {
-    const opp = effDir === "up" ? "DOWN" : "UP";
-    const text =
-      lockStatus === "locked"
-        ? `Heads up — even though this call locked, it could flip to ${opp} soon, so keep watching it.`
-        : lockStatus === "sat-out"
-          ? `The lean itself could flip to ${opp} soon — that is exactly why there is no call this window.`
-          : `Heads up — the lean could flip to ${opp} soon, so keep watching it.`;
-    return (
-      <p
-        className="mt-2 flex items-start gap-1.5 text-sm font-medium"
-        style={{ color: WARN }}
-      >
-        <TriangleAlert size={15} className="mt-0.5 shrink-0" aria-hidden />
-        <span>{text}</span>
-      </p>
-    );
-  }
-  return null;
+function FlipWarning({ a }: { a: Analysis }) {
+  if (!a.ready || a.flipRisk < 40) return null;
+  const opp = a.direction === "up" ? "DOWN" : "UP";
+  return (
+    <p
+      className="mt-2 flex items-start gap-1.5 text-sm font-medium"
+      style={{ color: WARN }}
+    >
+      <TriangleAlert size={15} className="mt-0.5 shrink-0" aria-hidden />
+      <span>
+        Heads up — this could still flip to {opp} before the window
+        ends (flip risk {a.flipRisk}).
+      </span>
+    </p>
+  );
 }
 
-/**
- * The call block under each card and at the top of the detail view.
- * For the first 7 minutes it shows the probability lean with a
- * countdown to the lock check; after the check it shows the locked
- * CALL, or the lean plus the no-call note when the window sat out.
- * The flip warning shows in every phase whenever flip risk is
- * elevated. It owns its own one-second clock so the countdown ticks
- * without re-rendering the whole card.
- */
 export function CallArea({
   a,
   big = false,
@@ -354,43 +289,34 @@ export function CallArea({
   stale = false,
   thin = null,
   receipt = null,
+  edgeNow = null,
 }: {
   a: Analysis;
   big?: boolean;
-  /** The confirmed (displayed) call + lock decision, from learning. */
   display?: ConfirmedCall | null;
-  /**
-   * The learned hold line for this market ("Locked calls like this
-   * one have held 8 times out of 10.") or the still-learning note.
-   * Null until finished windows exist; shown only once locked.
-   */
   hold?: string | null;
-  /** Last trade time, epoch seconds — decides the paused state. */
   marketTime?: number | null;
-  /** Feed stale (not answering): block lean/call loudly. */
   stale?: boolean;
-  /** Market too thin to call right now. */
   thin?: "spread" | "volume" | null;
-  /** Receipts line (calibration track record), when available. */
   receipt?: string | null;
+  edgeNow?: EdgeEvaluation | null;
 }) {
   const nowSec = useNowSec();
-  const lockIn = a.ready ? lockCheckInSec(nowSec) : null;
-  const lockStatus: LockStatus =
-    lockIn != null ? "pending" : (display?.lockStatus ?? "pending");
+  const elapsedSec = nowSec - Math.floor(nowSec / 900) * 900;
   const paused = marketTime == null || nowSec - marketTime > 180;
+  const hasEdge = display?.status === "edge";
   return (
     <>
       <CallBadge
         a={a}
         big={big}
-        lockStatus={lockStatus}
         leanPct={leanDisplayPct(a, nowSec)}
         paused={paused}
         stale={stale}
         thin={thin}
-        dir={lockStatus === "locked" ? (display?.direction ?? null) : null}
-        lockConfidence={display?.lockConfidence ?? null}
+        display={display}
+        edgeNow={edgeNow}
+        elapsedSec={elapsedSec}
       />
       {!paused && !stale && <ProbLine a={a} />}
       {!paused && !stale && receipt && (
@@ -407,71 +333,31 @@ export function CallArea({
           last ones received — not live. No lean and no call until it
           reconnects.
         </p>
-      ) : lockStatus === "pending" ? (
+      ) : hasEdge ? (
         <>
-          <LeanNote a={a} lockCheckIn={lockIn} />
-          <FlipWarning
-            a={a}
-            nowSec={nowSec}
-            display={display}
-            lockStatus={lockStatus}
-          />
-        </>
-      ) : lockStatus === "sat-out" ? (
-        <>
-          <p className="mt-2 text-sm font-medium">
-            {display?.lockReason === "thin"
-              ? "No call this window — too thin to call."
-              : "No call this window — too likely to flip."}
-            <span className="font-normal text-[var(--dim)]">
-              {display?.lockReason === "thin"
-                ? " At the 7-minute check the spread was too wide or too few contracts had traded, so we sat this one out. The lean above keeps updating until the window ends."
-                : display?.lockFlipRisk != null
-                  ? ` Flip risk was ${display.lockFlipRisk} at the 7-minute check, so we sat this one out. The lean above keeps updating until the window ends.`
-                  : ""}
-            </span>
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            Our model disagreed with the market by more than fees +
+            spread + safety
+            {display?.edgeElapsedSec != null
+              ? ` ${Math.floor(display.edgeElapsedSec / 60)}:${String(display.edgeElapsedSec % 60).padStart(2, "0")} into the window`
+              : ""}
+            , so this window gets a call — logged as a paper trade at
+            the ask. That is disagreement, not proven edge; the
+            scoreboard keeps the receipts.
           </p>
-          <FlipWarning
-            a={a}
-            nowSec={nowSec}
-            display={display}
-            lockStatus={lockStatus}
-          />
+          <FlipWarning a={a} />
+          {hold && <p className="mt-1.5 text-xs text-[var(--dim)]">{hold}</p>}
         </>
       ) : (
         <>
-          <FlipWarning
-            a={a}
-            nowSec={nowSec}
-            display={display}
-            lockStatus={lockStatus}
-          />
-          {hold && (
-            <p className="mt-1.5 text-xs text-[var(--dim)]">{hold}</p>
-          )}
+          <p className="mt-2 text-xs text-[var(--dim)]">
+            {elapsedSec < EDGE_START_ELAPSED_SEC
+              ? `Edge checks start at minute 2 (in ${fmtCountdown(EDGE_START_ELAPSED_SEC - elapsedSec)}). A call happens only if our number beats the ask by more than fees + spread + safety.`
+              : "No call unless our number beats the ask by more than fees + spread + safety. Most windows, the market looks right."}
+          </p>
+          <FlipWarning a={a} />
         </>
       )}
     </>
-  );
-}
-
-/**
- * While the lock check is still coming, say when it lands. The two
- * numbers behind the lean (market vs chart read) are in ProbLine.
- */
-function LeanNote({
-  a,
-  lockCheckIn,
-}: {
-  a: Analysis;
-  lockCheckIn: number | null;
-}) {
-  if (!a.ready) return null;
-  return (
-    <p className="mt-2 text-xs text-[var(--dim)]">
-      {lockCheckIn != null
-        ? `Lock check in ${fmtCountdown(lockCheckIn)} — 7 minutes into this 15 minutes, the call locks only if flip risk is under 40. This is a lean, not the call yet.`
-        : "Lock check due — the call locks only if flip risk is under 40. This is a lean, not the call yet."}
-    </p>
   );
 }

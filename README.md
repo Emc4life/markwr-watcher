@@ -10,10 +10,10 @@ Live 15-minute candlestick charts and up/down calls for crypto and commodity mar
 
 ## How the call works
 
-- Each card shows a **probability lean** from the start of the window — like `68% chance this ends UP`. Seven minutes in comes the lock check: if flip risk is under 40, the card shows **one plain locked call: UP or DOWN** with a confidence number for the rest of the window; if flip risk is 40 or higher, there is **no call that window at all** — just the lean, because the call would be too likely to flip.
+- **Edge-only calls (since Dec 13, 2026):** each card shows two numbers — what the market thinks and what we think. A call is made **only when our model probability beats the price you'd pay (the ask) by more than Kalshi's taker fee + the spread + a 2-point safety margin**. Most windows the card honestly says **"Market looks right — no edge"**. When the rule fires (checked from minute 2 to the close; first firing is the window's one recorded call), the card shows `EDGE: ▲ UP — our 74% vs ask 66¢, edge +6 after fees` and the call is logged as a **paper trade at the ask**, settled at the close minus fees, with cumulative/per-market paper P&L on the site. Edge means "our model disagrees enough to speak", **not proven edge** — a Dec 13, 2026 backtest found nothing we tested beats the Kalshi price after fees, so the buffer stays conservative and the paper scoreboard shows the truth over time.
 - The lean and the call start from the **Kalshi Yes price level** — the price is the market's probability (80¢ = Kalshi says 80% Up) — adjusted by a capped trend edge from the price chart (trend lines, push score, momentum, last 5 closed candles; composite score × 10, max ±10 points, adjusted probability clamped to 2–98%). Cards show both numbers: `Kalshi market says 80% Up · our chart read 74% Up`. The Yes price's movement this window (from the true window-start price, read server-side from the contract's 1-minute candlesticks) is shown as information only. With no live Kalshi price, the read falls back to the trend alone and says so. (Switched to the level model Dec 13, 2026; earlier calls followed Yes movement, so the track record mixes both during the transition.) Flip risk comes from the adjusted probability's distance from 50%, time remaining, recent Yes movement magnitude, and trend-exhaustion warning signs.
-- **The lock check comes 7 minutes into the window.** Before that, the card shows the probability lean with a countdown to the check. A sat-out window never locks later.
-- **Flip warning**: whenever flip risk is 40 or higher — during the lean, after a lock, or in a sat-out window — the card and detail view say so in plain words (`the lean could flip to DOWN soon`). Past Cycles shows when a locked call flipped (reconstructed minute by minute, precise to about a minute) and marks sat-out windows. Hold/accuracy rates describe locked windows only, and the stats count sat-out windows separately. In a downtrend, the detail view also scores whether a bounce back up is setting up.
+- **Fee math:** Kalshi taker fee = 0.07·P·(1−P) dollars per contract (fee schedule effective July 7, 2026, multiplier 1; verified against kalshi.com/docs/kalshi-fee-schedule.pdf), i.e. `7·p·(1−p)` probability points, max 1.75 at a 50¢ ask. Buffer = fee + full spread + 2 safety points (the ask already sits half a spread above the midpoint, so this is deliberately conservative). DOWN side uses NoAsk = 100 − YesBid. No two-sided book = no ask to beat = no edge call. Thin or stale feeds never fire. The recorder reconstructs the same rule minute by minute (minutes 2–15) from Yahoo 1-minute bars + Kalshi candlestick bid/ask, so shared records match the site to about a minute.
+- **Flip warning**: whenever flip risk is 40 or higher, the card and detail view say "this could still flip" in plain words — information only, it never creates or cancels a call. Past Cycles shows edge calls with their paper result, "no edge" windows, and older locked-era rows. Track-record eras: movement-based (before Dec 13, 2026) → level-based locked calls → edge-only calls; stats mix eras during the transition. In a downtrend, the detail view also scores whether a bounce back up is setting up.
 - The Yes price shown is the **bid/ask midpoint** when both sides of the book are real (a 0¢ bid is no bid); the last trade is only a fallback and is labeled as such in the detail view. The recorder reconstructs the same midpoint from candlestick bid/ask closes.
 - **Too thin to call:** a contract with a spread over 10¢ or fewer than 100 contracts traded this window gets no call — the card says so plainly and the lean shows grayed. Sat-out windows record the reason (`thin` vs flip risk).
 - **Stale data blocks calls loudly:** if a feed stops answering, the card shows a big STALE banner and no lean/call numbers are presented as live.
@@ -21,7 +21,7 @@ Live 15-minute candlestick charts and up/down calls for crypto and commodity mar
 - Commodity cards hide while their contracts aren't trading, with a plain note naming what's closed; they return when futures trading resumes.
 - Data refreshes every 10 seconds; the candle-close countdown ticks every second.
 - The **Leaders** tab follows Kalshi's Crypto Leader race: BTC, ETH, SOL, XRP and HYPE compete for the highest % gain in each 15-minute window. It shows the live race lines, the leader and margin, our model's probability that each coin finishes in front next to Kalshi's live Yes price, and who won the last 10 windows. Our probability is a correlated Monte Carlo: it replays the rest of the window 4,000 times using each coin's recent one-minute volatility and how the coins move together (no drift assumed), with the time left adjusted for Kalshi settling on the average price over the final minute.
-- Tap any market for the full detail view: a plain-words summary and the call's track record up top, then a live chart (1m / 5m / 15m candles, pinch/scroll to zoom, drag to pan) with toggleable indicators (EMA 9/21, Bollinger Bands, SuperTrend, RSI, MACD, Stochastic, Squeeze Momentum, WaveTrend), the strike line with crossed-strike diamonds, LEANING / LOCKED markers showing where the lean and the locked call stood (no LOCKED marker in a sat-out window), Kalshi volume and chance-of-Up panels, the live Kalshi order book, the last 10 finished windows with our call next to each result, a call-stability score, and every number explained in short, plain sentences.
+- Tap any market for the full detail view: a plain-words summary and the call's track record up top, then a live chart (1m / 5m / 15m candles, pinch/scroll to zoom, drag to pan) with toggleable indicators (EMA 9/21, Bollinger Bands, SuperTrend, RSI, MACD, Stochastic, Squeeze Momentum, WaveTrend), the strike line with crossed-strike diamonds, LEANING / EDGE markers, Kalshi volume and chance-of-Up panels, the live Kalshi order book, the last 10 finished windows with our call (or "no edge") next to each result, an edge-check panel showing the buffer math, and every number explained in short, plain sentences.
 
 ## Data sources
 
@@ -63,7 +63,8 @@ vercel dev
 ## Tests
 
 ```bash
-npx tsx scripts/test-lock.ts        # 7-minute lock / sat-out rules
+npx tsx scripts/test-edge.ts        # edge rule, fee math, paper P&L
+npx tsx scripts/test-lock.ts        # legacy lock rules (history)
 npx tsx scripts/test-level.ts       # Yes-level model
 npx tsx scripts/test-yes-start.ts   # window-start Yes price
 npx tsx scripts/test-scoreboard.ts  # Brier scoreboard math
@@ -97,10 +98,13 @@ MIT — see [LICENSE](LICENSE).
 
 ## Scoreboard (since 2026-12-13)
 
-At every window's 7-minute lock check, the recorder logs our model
-probability of UP and Kalshi's Yes price (the market's probability)
-at the same moment — locked or sat out — tagged with the model
-version (`level-v1-2026-12-13`). At the close it adds the outcome.
+At every window's 7-minute mark, the recorder logs our model
+probability of UP and Kalshi's Yes midpoint (the market's
+probability) at the same moment — edge fired by then or not —
+tagged with the model version (`edge-v1-2026-12-13`; earlier rows
+`level-v1-2026-12-13`). At the close it adds the outcome. Edge
+calls are additionally paper-traded (buy 1 contract at the ask,
+settle, minus fee) with cumulative and per-market P&L.
 Both numbers are Brier-scored over the same finished windows (lower
 is better; 0.25 is a coin flip), with per-market scores and model
 calibration deciles served by `/api/learning`. The app only counts
