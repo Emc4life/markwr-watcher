@@ -501,7 +501,9 @@ function KalshiPanelBody({
       {k.yesPrice != null &&
         (moved && yc != null ? (
           <p className="mt-1 text-sm text-[var(--dim)]">
-            When this 15 minutes began, a Yes ticket cost{" "}
+            {k.yesStartExact === false
+              ? "When we started watching this 15 minutes, a Yes ticket cost"
+              : "When this 15 minutes began, a Yes ticket cost"}{" "}
             {fmtCents(k.yesStart)}. It costs {fmtCents(k.yesPrice)} now —{" "}
             {yc >= 0 ? "up" : "down"} {fmtCents(Math.abs(yc))}. A{" "}
             {yc >= 0 ? "rising" : "falling"} Yes price points{" "}
@@ -566,9 +568,17 @@ function KalshiPanelBody({
           hint="Sell a Yes ticket and you get the first price. Buy one and you pay the second."
         />
         <StatCell
-          label="Yes price at the start"
+          label={
+            k.yesStartExact === false
+              ? "Yes price when watching began"
+              : "Yes price at the start"
+          }
           value={fmtCents(k.yesStart)}
-          hint="What a Yes ticket cost when this 15 minutes began."
+          hint={
+            k.yesStartExact === false
+              ? "What a Yes ticket cost when this page started watching; the window-start price was unavailable."
+              : "What a Yes ticket cost when this 15 minutes began."
+          }
         />
         <StatCell
           label="Yes price move"

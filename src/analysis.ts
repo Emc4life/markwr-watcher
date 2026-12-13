@@ -6,8 +6,8 @@
 // 5 closed candles' up/down push and candle structure combine into
 // one score in [-1, 1]. The Kalshi side comes
 // ONLY from the Yes price's movement over the current 15-minute window
-// (live Yes minus the first Yes price sampled this window, tracked
-// server-side): a rising Yes price points Kalshi UP and a falling one
+// (live Yes minus the Yes price at the window start, from the
+// contract's candlesticks): a rising Yes price points Kalshi UP and a falling one
 // points Kalshi DOWN, whatever the Yes level is. The Yes price LEVEL
 // (above / below 50¢) is shown as information only and never decides
 // the Kalshi side or the call. With no real Yes movement yet, Kalshi
@@ -41,7 +41,7 @@ export type Direction = "up" | "down" | "flat";
 /** The live Kalshi signal the server returns for a market, if any. */
 export interface KalshiSignal {
   yesPrice: number | null; // cents, 0–100
-  yesStart: number | null; // first Yes price sampled this window, cents
+  yesStart: number | null; // Yes price at the window start, cents
   yesChange: number | null; // cents, live Yes − yesStart
   yesTrend: "up" | "down" | "flat" | null; // movement over this window
 }

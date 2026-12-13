@@ -14,9 +14,11 @@ export interface Candle {
 }
 
 /** The live Kalshi 15-minute contract matched to a market, as the
- *  server returns it: a fresh contract with no window movement yet.
- *  The client merges each fresh contract with the previous one (see
- *  ./kalshi.ts) to build the Yes-price movement over the window. */
+ *  server returns it: yesStart is the true Yes price at the window
+ *  start (from the contract's candlesticks), so the movement is
+ *  right even on a mid-window page load. The client merges each
+ *  contract with the previous one (see ./kalshi.ts) to track
+ *  samples for the chance line. */
 export interface KalshiContract {
   ticker: string;
   targetPrice: number | null; // floor strike: the price to beat
@@ -29,6 +31,10 @@ export interface KalshiContract {
   volume: number | null; // contracts traded this window
   stale: boolean;
   yesStart: number | null;
+  // Client-side only: true when yesStart is the server's true
+  // window-start price; false when it is the first sample seen
+  // since page load (server candlesticks unavailable).
+  yesStartExact?: boolean;
   yesChange: number | null; // cents, live Yes − window-start Yes
   yesTrend: "up" | "down" | "flat" | null;
   yesHistory: { t: number; p: number }[];

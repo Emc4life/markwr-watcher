@@ -16,11 +16,13 @@
 //   same underlying and the same quarter-hour window, from Kalshi's
 //   public (unauthenticated) market API.
 //
-// The Kalshi contract returned here is FRESH (no window movement yet):
-// the browser merges each fresh contract with the previous one to
-// track the Yes-price movement over the window (see src/kalshi.ts),
-// because serverless functions are stateless and a warm instance
-// cannot be relied on to hold the history.
+// The Kalshi contract carries the TRUE Yes price at the window
+// start (yesStart, from the contract's 1-minute candlesticks — the
+// same definition the shared recorder uses, see
+// api/lib/kalshi-candles.ts), so the window movement is correct
+// even when the page is opened or reloaded mid-window. The browser
+// still tracks samples for the chance line, and falls back to
+// client-tracked movement only when yesStart is unavailable.
 //
 // On an upstream failure this serves the last cached data and marks it
 // stale; it never invents prices. Caches are in-memory with the same
@@ -33,6 +35,8 @@
 // live); the user-facing name stays "HYPE". `kalshiSeries` is the
 // Kalshi 15-minute series ticker for the same underlying (every one
 // verified live against Kalshi's public API).
+import { fetchKalshiYesStart } from "./kalshi-candles.js";
+
 export const WATCHLIST = [
   { symbol: "BTC-USD", name: "Bitcoin", kind: "crypto", code: "BTC", accent: "#f7931a", kalshiSeries: "KXBTC15M" },
   { symbol: "ETH-USD", name: "Ethereum", kind: "crypto", code: "ETH", accent: "#627eea", kalshiSeries: "KXETH15M" },
@@ -272,11 +276,55 @@ function kTime(x: unknown): number | null {
  * the Yes price on the dashboard is the same contract, in the same
  * 15-minute window, that Kalshi itself is trading.
  *
- * The returned contract is FRESH: yesStart is the live Yes price,
- * yesChange is 0, yesTrend is "flat", direction is null and the
- * history is empty. The browser fills in the window movement (see
- * src/kalshi.ts).
+ * yesStart is the TRUE Yes price at the window start, from the
+ * contract's 1-minute candlesticks (shared definition with the
+ * recorder). It is fixed for the life of the contract, so it is
+ * fetched once per ticker and cached in module scope; a warm
+ * instance never refetches it, and a cold instance refetches it on
+ * the first poll. Null only when the candlesticks are unavailable
+ * yet (window just opened, or Kalshi unreachable) — the browser
+ * then falls back to movement tracked since page load, and the
+ * next poll retries.
  */
+// ticker → window-start Yes price (cents) + contract close, for
+// pruning. Only known values are cached; misses retry next refresh.
+const yesStartCache = new Map<
+  string,
+  { value: number; closeTime: number | null }
+>();
+
+async function resolveYesStart(
+  entry: WatchlistEntry,
+  ticker: string,
+  openTime: number | null,
+  closeTime: number | null,
+  nowSec: number,
+): Promise<number | null> {
+  const hit = yesStartCache.get(ticker);
+  if (hit) return hit.value;
+  if (openTime == null || nowSec <= openTime) return null;
+  const endTs = Math.min(nowSec, closeTime ?? nowSec);
+  const value = await fetchKalshiYesStart(
+    entry.kalshiSeries,
+    ticker,
+    openTime,
+    endTs,
+  );
+  if (value != null) {
+    // Prune contracts whose windows have ended so the map stays
+    // small on a long-lived warm instance.
+    if (yesStartCache.size >= 64) {
+      for (const [t, row] of yesStartCache) {
+        if (row.closeTime != null && row.closeTime <= nowSec) {
+          yesStartCache.delete(t);
+        }
+      }
+    }
+    yesStartCache.set(ticker, { value, closeTime });
+  }
+  return value;
+}
+
 async function fetchKalshi(
   entry: WatchlistEntry,
 ): Promise<KalshiContract | null> {
@@ -321,22 +369,42 @@ async function fetchKalshi(
         ? (yesBid + yesAsk) / 2
         : (yesAsk ?? yesBid ?? last);
   const yesPrice = yesDollars != null ? yesDollars * 100 : null;
+  const ticker = r.ticker as string;
+  const yesStart = await resolveYesStart(
+    entry,
+    ticker,
+    chosen.open,
+    chosen.close,
+    nowSec,
+  );
+  const yesChange =
+    yesPrice != null && yesStart != null ? yesPrice - yesStart : null;
+  const yesTrend: KalshiContract["yesTrend"] =
+    yesChange == null
+      ? null
+      : yesChange >= 1
+        ? "up"
+        : yesChange <= -1
+          ? "down"
+          : "flat";
   return {
-    ticker: r.ticker as string,
+    ticker,
     targetPrice: kNum(r.floor_strike),
     yesPrice,
     yesBid: yesBid != null ? yesBid * 100 : null,
     yesAsk: yesAsk != null ? yesAsk * 100 : null,
     openTime: chosen.open,
     closeTime: chosen.close,
-    // Movement direction is filled in client-side by withYesHistory;
-    // a fresh contract on its own has no window movement yet.
-    direction: null,
+    // Direction IS the Yes movement over the window (never the
+    // level); null when the movement is flat or not yet known. The
+    // browser recomputes it from yesStart on every poll.
+    direction:
+      yesTrend === "up" ? "up" : yesTrend === "down" ? "down" : null,
     volume: kNum(r.volume_fp),
     stale: false,
-    yesStart: yesPrice,
-    yesChange: yesPrice != null ? 0 : null,
-    yesTrend: yesPrice != null ? "flat" : null,
+    yesStart,
+    yesChange,
+    yesTrend,
     yesHistory: [],
   };
 }
