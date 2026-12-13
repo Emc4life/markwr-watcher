@@ -37,6 +37,7 @@ export interface SatOutWindow {
   s: string;
   w: number;
   flipRisk: number; // flip risk at the 7-minute lock check
+  reason?: "flip" | "thin"; // why no call; absent = flip risk (older rows)
 }
 
 export interface LearningState {
@@ -55,6 +56,7 @@ export interface ConfirmedCall {
   lockConf: StrengthBucket | null;
   lockConfidence: number | null;
   lockFlipRisk: number | null;
+  lockReason?: "flip" | "thin" | null; // why sat out, when sat out
 }
 
 export function flipBucket(flipRisk: number): FlipBucket {
@@ -125,7 +127,37 @@ export function kalshiSignal(m: MarketData): KalshiSignal | null {
     yesStart: k.yesStart,
     yesChange: k.yesChange,
     yesTrend: k.yesTrend,
+    yesBid: k.yesBid,
+    yesAsk: k.yesAsk,
+    yesSpread:
+      k.yesBid != null && k.yesBid > 0 && k.yesAsk != null && k.yesAsk > 0
+        ? k.yesAsk - k.yesBid
+        : null,
+    yesVolume: k.volume,
+    yesPriceSource: k.yesPriceSource ?? null,
   };
+}
+
+// --- Thin markets ------------------------------------------------------
+// A contract too thin to trust gets no call: a wide bid-ask spread
+// means the "market probability" is mostly guesswork, and near-zero
+// volume means almost nobody is actually betting. Thresholds:
+// spread over 10¢, or fewer than 100 contracts traded this window
+// (live crypto windows trade tens of thousands; 100 is a floor for
+// "somebody is here", judged from minute 2 onward so the opening
+// seconds don't read as thin).
+export const THIN_SPREAD_CENTS = 10;
+export const THIN_VOLUME_CONTRACTS = 100;
+
+export function thinReason(
+  spreadCents: number | null | undefined,
+  volume: number | null | undefined,
+): "spread" | "volume" | null {
+  if (spreadCents != null && spreadCents > THIN_SPREAD_CENTS) {
+    return "spread";
+  }
+  if (volume != null && volume < THIN_VOLUME_CONTRACTS) return "volume";
+  return null;
 }
 
 // --- Stats, in plain words --------------------------------------------
@@ -231,7 +263,10 @@ export interface SharedStats {
   // windows only.
   satOut?: number;
   perMarketSatOut?: Record<string, number>;
-  satOutRecent?: Record<string, Array<{ w: number; flipRisk: number }>>;
+  satOutRecent?: Record<
+    string,
+    Array<{ w: number; flipRisk: number; reason?: "flip" | "thin" }>
+  >;
   // Phase-1 scoreboard (additive; older payloads may not carry it):
   // our probability vs Kalshi's price at the 7-minute check,
   // Brier-scored over finished windows since 2026-12-13.
@@ -436,6 +471,42 @@ export function scoreboardLine(stats: SharedStats | null): string {
   return sb.n < 100
     ? `${base} Still early — this only means something after a few hundred windows.`
     : base;
+}
+
+/**
+ * Receipts: how often reads in the current lean's decile actually
+ * came true, from the scoreboard calibration buckets. Quoted only
+ * with at least 30 finished windows in the bucket — below that the
+ * honest line says we're still collecting, with the count so far.
+ */
+export const RECEIPT_MIN_N = 30;
+export function receiptLine(
+  stats: SharedStats | null,
+  leanDir: "up" | "down",
+  leanPct: number,
+): { text: string; sufficient: boolean } {
+  const lo = Math.min(90, Math.floor(leanPct / 10) * 10);
+  const range = `${lo}–${lo + 10}%`;
+  const side = leanDir === "up" ? "UP" : "DOWN";
+  const buckets = stats?.scoreboard?.calibration ?? [];
+  // Calibration buckets are keyed by model probability of UP; a
+  // DOWN lean at 74% is a 26% UP read, in the 20–30 bucket.
+  const probUp = leanDir === "up" ? leanPct : 100 - leanPct;
+  const bucketLo = Math.min(90, Math.floor(probUp / 10) * 10);
+  const bucket = buckets.find((b) => b.lo === bucketLo) ?? null;
+  const n = bucket?.n ?? 0;
+  if (!bucket || n < RECEIPT_MIN_N || bucket.actualFreq == null) {
+    return {
+      text: `Receipts: still collecting — when we say ${range} ${side}, we need ${RECEIPT_MIN_N}+ finished windows like that before quoting how often it happened (${n} so far).`,
+      sufficient: false,
+    };
+  }
+  const happened =
+    leanDir === "up" ? bucket.actualFreq : 100 - bucket.actualFreq;
+  return {
+    text: `Receipts: when we said ${range} ${side}, it ended ${side} ${Math.round(happened)}% of the time, out of ${n} finished windows.`,
+    sufficient: true,
+  };
 }
 
 // Re-exported types so the recorder can work with the same shapes

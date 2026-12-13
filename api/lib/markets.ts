@@ -35,7 +35,7 @@
 // live); the user-facing name stays "HYPE". `kalshiSeries` is the
 // Kalshi 15-minute series ticker for the same underlying (every one
 // verified live against Kalshi's public API).
-import { fetchKalshiYesStart } from "./kalshi-candles.js";
+import { fetchKalshiYesStart, yesPriceFromBook } from "./kalshi-candles.js";
 
 export const WATCHLIST = [
   { symbol: "BTC-USD", name: "Bitcoin", kind: "crypto", code: "BTC", accent: "#f7931a", kalshiSeries: "KXBTC15M" },
@@ -79,7 +79,8 @@ export interface Candle {
 export interface KalshiContract {
   ticker: string;
   targetPrice: number | null; // floor strike: the price to beat
-  yesPrice: number | null; // cents, 0–100
+  yesPrice: number | null; // cents, 0–100 — bid/ask midpoint, else last trade
+  yesPriceSource: "midpoint" | "last" | null;
   yesBid: number | null; // cents
   yesAsk: number | null; // cents
   openTime: number | null; // epoch seconds
@@ -359,15 +360,15 @@ async function fetchKalshi(
   const yesBid = kNum(r.yes_bid_dollars);
   const yesAsk = kNum(r.yes_ask_dollars);
   const last = kNum(r.last_price_dollars);
-  // Yes price in cents: the last trade when there is one, else the
-  // midpoint of the live bid/ask — the same number Kalshi shows as the
-  // contract's chance.
-  const yesDollars =
-    last != null && last > 0
-      ? last
-      : yesBid != null && yesAsk != null
-        ? (yesBid + yesAsk) / 2
-        : (yesAsk ?? yesBid ?? last);
+  // Yes price in cents: the bid/ask midpoint when both sides are
+  // real (a 0¢ bid is no bid) — that is what the market thinks
+  // right now. The last trade is only a fallback, labeled as such:
+  // in a thin market it can be minutes old.
+  const { price: yesDollars, source: yesPriceSource } = yesPriceFromBook(
+    yesBid,
+    yesAsk,
+    last,
+  );
   const yesPrice = yesDollars != null ? yesDollars * 100 : null;
   const ticker = r.ticker as string;
   const yesStart = await resolveYesStart(
@@ -391,6 +392,7 @@ async function fetchKalshi(
     ticker,
     targetPrice: kNum(r.floor_strike),
     yesPrice,
+    yesPriceSource,
     yesBid: yesBid != null ? yesBid * 100 : null,
     yesAsk: yesAsk != null ? yesAsk * 100 : null,
     openTime: chosen.open,

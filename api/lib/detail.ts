@@ -21,6 +21,7 @@ import {
   type WatchlistEntry,
 } from "./markets.js";
 import { fetchKalshiTickerForWindow } from "./kalshi-history.js";
+import { minuteYes, yesPriceFromBook } from "./kalshi-candles.js";
 import {
   loadState,
   reconstructFlipMinute,
@@ -44,7 +45,8 @@ export interface DetailBar {
 export interface DetailKalshi {
   ticker: string;
   strike: number | null; // floor strike, underlying price units
-  yesPrice: number | null; // cents
+  yesPrice: number | null; // cents — bid/ask midpoint, else last trade
+  yesPriceSource: "midpoint" | "last" | null;
   yesBid: number | null;
   yesAsk: number | null;
   openTime: number | null;
@@ -199,16 +201,17 @@ async function fetchContract(
   const yesBid = kNum(r.yes_bid_dollars);
   const yesAsk = kNum(r.yes_ask_dollars);
   const last = kNum(r.last_price_dollars);
-  const yesDollars =
-    last != null && last > 0
-      ? last
-      : yesBid != null && yesAsk != null
-        ? (yesBid + yesAsk) / 2
-        : (yesAsk ?? yesBid ?? last);
+  // Midpoint when both sides are real, else last trade (labeled).
+  const { price: yesDollars, source: yesPriceSource } = yesPriceFromBook(
+    yesBid,
+    yesAsk,
+    last,
+  );
   return {
     ticker: r.ticker as string,
     strike: kNum(r.floor_strike),
     yesPrice: yesDollars != null ? yesDollars * 100 : null,
+    yesPriceSource,
     yesBid: yesBid != null ? yesBid * 100 : null,
     yesAsk: yesAsk != null ? yesAsk * 100 : null,
     openTime: kTime(r.open_time),
@@ -248,12 +251,7 @@ async function fetchChance(
     if (typeof t !== "number" || t <= windowStart || t > nowSec + 60) {
       continue;
     }
-    const close = kNum(c.price?.close_dollars);
-    const prev = kNum(c.price?.previous_dollars);
-    const bid = kNum(c.yes_bid?.close_dollars);
-    const ask = kNum(c.yes_ask?.close_dollars);
-    const yesDollars =
-      close ?? prev ?? (bid != null && ask != null ? (bid + ask) / 2 : (ask ?? bid));
+    const yesDollars = minuteYes(c);
     if (yesDollars == null) continue;
     const openDollars = kNum(c.price?.open_dollars);
     points.push({

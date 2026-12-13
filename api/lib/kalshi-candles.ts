@@ -24,6 +24,7 @@ export function kNum(x: unknown): number | null {
 
 export interface KalshiCandle {
   end_period_ts?: number;
+  volume_fp?: string;
   price?: {
     open_dollars?: string;
     close_dollars?: string;
@@ -33,17 +34,47 @@ export interface KalshiCandle {
   yes_ask?: { close_dollars?: string };
 }
 
-/** One minute's Yes price in dollars: last trade, else the previous
- *  price, else the bid/ask midpoint. */
+export type YesPriceSource = "midpoint" | "last";
+
+/**
+ * The market probability from a live book, in dollars: the bid/ask
+ * MIDPOINT when both sides are real (a 0 bid is no bid — averaging
+ * it in would invent a price), else the last trade. The midpoint
+ * is what the market thinks right now; a last trade in a thin
+ * market can be minutes old. Source is returned so the UI can
+ * label a last-trade fallback honestly.
+ */
+export function yesPriceFromBook(
+  yesBid: number | null,
+  yesAsk: number | null,
+  last: number | null,
+): { price: number | null; source: YesPriceSource | null } {
+  if (
+    yesBid != null &&
+    yesBid > 0 &&
+    yesAsk != null &&
+    yesAsk > 0 &&
+    yesAsk >= yesBid
+  ) {
+    return { price: (yesBid + yesAsk) / 2, source: "midpoint" };
+  }
+  if (last != null && last > 0) return { price: last, source: "last" };
+  const oneSide = yesAsk ?? yesBid;
+  return oneSide != null && oneSide > 0
+    ? { price: oneSide, source: "last" }
+    : { price: null, source: null };
+}
+
+/** One minute's Yes price in dollars: bid/ask midpoint at the
+ *  minute close when both sides exist, else last trade, else the
+ *  previous price. Same convention as the live book. */
 export function minuteYes(c: KalshiCandle): number | null {
-  const close = kNum(c.price?.close_dollars);
-  if (close != null) return close;
-  const prev = kNum(c.price?.previous_dollars);
-  if (prev != null) return prev;
   const bid = kNum(c.yes_bid?.close_dollars);
   const ask = kNum(c.yes_ask?.close_dollars);
-  if (bid != null && ask != null) return (bid + ask) / 2;
-  return ask ?? bid;
+  const close = kNum(c.price?.close_dollars);
+  const { price } = yesPriceFromBook(bid, ask, close);
+  if (price != null) return price;
+  return kNum(c.price?.previous_dollars);
 }
 
 /**
@@ -110,7 +141,35 @@ export function signalFromCandles(
   const yesChange = yesPrice - yesStart;
   const yesTrend: KalshiSignal["yesTrend"] =
     yesChange >= 1 ? "up" : yesChange <= -1 ? "down" : "flat";
-  return { yesPrice, yesStart, yesChange, yesTrend };
+  // Book facts at the end of the range, for thin-market checks:
+  // spread from the last minute's bid/ask close, volume summed over
+  // the range. Null when the candlesticks don't carry them.
+  const bid = kNum(last.yes_bid?.close_dollars);
+  const ask = kNum(last.yes_ask?.close_dollars);
+  const { source } = yesPriceFromBook(
+    bid,
+    ask,
+    kNum(last.price?.close_dollars),
+  );
+  let volume: number | null = null;
+  for (const c of cs) {
+    const v = kNum(c.volume_fp);
+    if (v != null) volume = (volume ?? 0) + v;
+  }
+  return {
+    yesPrice,
+    yesStart,
+    yesChange,
+    yesTrend,
+    yesBid: bid != null ? bid * 100 : null,
+    yesAsk: ask != null ? ask * 100 : null,
+    yesSpread:
+      bid != null && bid > 0 && ask != null && ask > 0
+        ? (ask - bid) * 100
+        : null,
+    yesVolume: volume,
+    yesPriceSource: source,
+  };
 }
 
 /**

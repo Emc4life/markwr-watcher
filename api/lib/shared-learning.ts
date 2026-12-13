@@ -54,6 +54,7 @@ import {
   kalshiSignal,
   liveCandles,
   scoreboardSummary,
+  thinReason,
   type CallDir,
   type FlipBucket,
   type ScoreboardRow,
@@ -93,6 +94,7 @@ export interface SatOutRecord {
   s: string;
   w: number;
   flipRisk: number;
+  reason?: "flip" | "thin"; // absent = flip risk (older rows)
 }
 
 /** A scoreboard prediction logged at the 7-minute check, awaiting
@@ -113,7 +115,10 @@ export interface SharedLearningState {
   // Sat-out windows (flip risk >= 40 at the 7-minute check): the
   // decision record dedupes recorder runs, the count/by-market/
   // recent lists feed the stats. No outcome is ever recorded.
-  satOutDecisions?: Record<string, { flipRisk: number }>;
+  satOutDecisions?: Record<
+    string,
+    { flipRisk: number; reason?: "flip" | "thin" }
+  >;
   satOutCount?: number;
   satOutByMarket?: Record<string, number>;
   satOutRecent?: SatOutRecord[];
@@ -319,7 +324,7 @@ export function aggregateStats(
   const satOutRecent: NonNullable<SharedStats["satOutRecent"]> = {};
   for (const r of state.satOutRecent ?? []) {
     const list = satOutRecent[r.s] ?? [];
-    list.push({ w: r.w, flipRisk: r.flipRisk });
+    list.push({ w: r.w, flipRisk: r.flipRisk, reason: r.reason });
     satOutRecent[r.s] = list.slice(-12);
   }
   return {
@@ -553,7 +558,14 @@ async function snapshotHardCall(
     return false;
   }
   const dir = a.direction as CallDir;
+  // Thin market at the check (spread over 10¢ or under 100
+  // contracts traded, from the candlesticks truncated at the mark):
+  // no call, sat out with reason "thin", whatever flip risk says.
+  const thin = signal
+    ? thinReason(signal.yesSpread, signal.yesVolume)
+    : null;
   const decision =
+    thin != null ||
     decideLock(HARD_CALL_ELAPSED_SEC, a.flipRisk) === "sat-out"
       ? "sat-out"
       : "locked";
@@ -583,6 +595,7 @@ async function snapshotHardCall(
     state.satOutDecisions = state.satOutDecisions ?? {};
     state.satOutDecisions[snapshotKey(m.symbol, w)] = {
       flipRisk: a.flipRisk,
+      reason: thin != null ? "thin" : "flip",
     };
     state.satOutCount = (state.satOutCount ?? 0) + 1;
     state.satOutByMarket = state.satOutByMarket ?? {};
@@ -590,11 +603,19 @@ async function snapshotHardCall(
       (state.satOutByMarket[m.symbol] ?? 0) + 1;
     state.satOutRecent = [
       ...(state.satOutRecent ?? []),
-      { s: m.symbol, w, flipRisk: a.flipRisk },
+      {
+        s: m.symbol,
+        w,
+        flipRisk: a.flipRisk,
+        reason: thin != null ? ("thin" as const) : ("flip" as const),
+      },
     ].slice(-MAX_OUTCOMES);
     notes.push({
       symbol: m.symbol,
-      note: `sat out window ${w} (flip risk ${a.flipRisk} at the 7-minute check — no call)`,
+      note:
+        thin != null
+          ? `sat out window ${w} (too thin to call at the 7-minute check: ${thin === "spread" ? `spread ${signal?.yesSpread?.toFixed(1)}¢` : `volume ${Math.round(signal?.yesVolume ?? 0)} contracts`} — no call)`
+          : `sat out window ${w} (flip risk ${a.flipRisk} at the 7-minute check — no call)`,
     });
     return true;
   }

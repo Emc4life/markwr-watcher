@@ -32,6 +32,7 @@ import {
   HARD_CALL_ELAPSED_SEC,
   kalshiSignal,
   liveCandles,
+  thinReason,
   type CallDir,
   type ConfirmedCall,
   type LockStatus,
@@ -56,6 +57,8 @@ export {
   kalshiSignal,
   learningNote,
   liveCandles,
+  receiptLine,
+  thinReason,
   scoreboardLine,
   scorecardLine,
   sharedAccuracy,
@@ -162,6 +165,7 @@ export function pendingCall(): ConfirmedCall {
     lockConf: null,
     lockConfidence: null,
     lockFlipRisk: null,
+    lockReason: null,
   };
 }
 
@@ -205,6 +209,7 @@ interface TrackEntry {
     flipRisk: number;
   } | null;
   lockFlipRisk: number | null;
+  lockReason: "flip" | "thin" | null;
   flips: number;
   firstFlipAt: number | null;
   lastDir: CallDir | null; // last confirmed direction seen in this window
@@ -221,6 +226,7 @@ function newEntry(windowId: number): TrackEntry {
     lockStatus: "pending",
     firstLive: null,
     lockFlipRisk: null,
+    lockReason: null,
     flips: 0,
     firstFlipAt: null,
     lastDir: null,
@@ -242,6 +248,7 @@ function entryCall(entry: TrackEntry): ConfirmedCall {
     lockConf: entry.firstLive?.conf ?? null,
     lockConfidence: entry.firstLive?.confidence ?? null,
     lockFlipRisk: entry.lockFlipRisk,
+    lockReason: entry.lockReason,
   };
 }
 
@@ -304,7 +311,8 @@ export function useCallLearning(markets: MarketData[]): {
         prev.flipAt !== next.flipAt ||
         prev.lockStatus !== next.lockStatus ||
         prev.lockedDir !== next.lockedDir ||
-        prev.lockFlipRisk !== next.lockFlipRisk
+        prev.lockFlipRisk !== next.lockFlipRisk ||
+        prev.lockReason !== next.lockReason
       ) {
         confirmedMap().set(symbol, next);
       }
@@ -366,10 +374,23 @@ export function useCallLearning(markets: MarketData[]): {
       const dir = a.direction as CallDir;
 
       if (entry.lockStatus === "pending") {
-        // The one-time check. This decision holds for the window:
+        // The one-time check. A thin market (spread over 10¢ or
+        // under 100 contracts traded) sits out too. This decision
+        // holds for the window:
         // locked stays locked (the displayed call may still flip
         // with 2-poll confirmation); sat-out never locks later.
-        entry.lockStatus = decideLock(elapsed, a.flipRisk);
+        const sig = kalshiSignal(m);
+        const thin = sig
+          ? thinReason(sig.yesSpread, sig.yesVolume)
+          : null;
+        entry.lockStatus =
+          thin != null ? "sat-out" : decideLock(elapsed, a.flipRisk);
+        entry.lockReason =
+          entry.lockStatus === "sat-out"
+            ? thin != null
+              ? "thin"
+              : "flip"
+            : null;
         entry.lockFlipRisk = a.flipRisk;
         if (entry.lockStatus === "locked") {
           entry.firstLive = {
@@ -386,6 +407,7 @@ export function useCallLearning(markets: MarketData[]): {
             s: m.symbol,
             w: windowId,
             flipRisk: a.flipRisk,
+            reason: entry.lockReason ?? "flip",
           });
           if (added !== nextLearning) {
             nextLearning = added;

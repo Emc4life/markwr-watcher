@@ -22,6 +22,7 @@ function listFiles() {
     "index.html",
     "vercel.json",
     "README.md",
+    "LICENSE",
     ".gitignore",
   ];
   const out = [...roots];
@@ -43,6 +44,9 @@ function listFiles() {
       p !== "scripts/test-yes-start.ts" &&
       p !== "scripts/test-level.ts" &&
       p !== "scripts/test-scoreboard.ts" &&
+      p !== "scripts/test-phase23.ts" &&
+      p !== "scripts/test-golden.ts" &&
+      !p.startsWith("scripts/fixtures/") &&
       p !== "scripts/upload-to-vercel.mjs" &&
       !p.endsWith(".png"), // icons are generated at build time
   );

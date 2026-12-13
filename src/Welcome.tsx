@@ -49,13 +49,13 @@ const STEPS: Step[] = [
   },
   {
     icon: TrendingUp,
-    title: "How to read a card",
-    body: "Each card shows the live price, the Target (the price when this 15 minutes started), how far the price has moved from it, and the Kalshi Yes price — what a Yes ticket costs right now.",
+    title: "Two numbers on every card",
+    body: "Every card is built around two numbers. First, what the market thinks: Kalshi's Yes price is a probability — 62¢ means Kalshi's traders say about 62% chance this window ends UP. Second, what we think: our chart read starts from that market number and adjusts it a little (at most 10 points) for the price trend. When the two numbers disagree, the card shows both, plainly.",
   },
   {
     icon: Clock,
     title: "The lean, then the call",
-    body: "For the first 7 minutes of each window, every card shows a probability lean — like \"68% chance this ends UP\" — updating as the market moves. It starts from Kalshi's Yes price, which is the market's own probability (80¢ means Kalshi says 80% Up), and our chart read adjusts it by at most 10 points for the price trend. Both numbers are on every card. Seven minutes in comes the lock check: if flip risk is under 40, you get one plain call, CALL: UP or CALL: DOWN, locked for the rest of the window. If flip risk is 40 or higher, there is no call that window at all — just the lean, because the call would be too likely to flip. Either way, the flip warning shows whenever flip risk is high.",
+    body: "For the first 7 minutes of each window, every card shows a probability lean — like \"68% chance this ends UP\" — which is our number, next to the market's. Seven minutes in comes the lock check: if flip risk is under 40, you get one plain call, CALL: UP or CALL: DOWN, locked for the rest of the window. If flip risk is 40 or higher — or the contract is too thin to trust — there is no call that window at all, just the lean. Either way, the flip warning shows whenever flip risk is high, and the scoreboard at the bottom keeps honest score of our number against the market's.",
   },
   {
     icon: MousePointerClick,
@@ -162,8 +162,16 @@ export function Welcome({ onClose }: { onClose: () => void }) {
               </span>
             </div>
             <div className="mt-1.5 flex justify-between">
-              <span className="text-[var(--dim)]">Kalshi Yes</span>
-              <span className="font-bold text-[var(--text)]">62¢</span>
+              <span className="text-[var(--dim)]">Market thinks</span>
+              <span className="font-bold text-[var(--text)]">
+                62% ▲ Up
+              </span>
+            </div>
+            <div className="mt-1.5 flex justify-between">
+              <span className="text-[var(--dim)]">We think</span>
+              <span className="font-bold" style={{ color: "var(--up)" }}>
+                68% ▲ Up
+              </span>
             </div>
             <p className="mt-2 text-xs text-[var(--dim)]">
               Example card — not live prices.

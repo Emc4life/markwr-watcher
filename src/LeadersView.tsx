@@ -632,6 +632,7 @@ export function LeadersView({
                       color: p.winningPct >= 0 ? UP : DOWN,
                     }}
                   >
+                    {p.winningPct >= 0 ? "▲ " : "▼ "}
                     {fmtPct3(p.winningPct)}
                   </span>
                 </div>

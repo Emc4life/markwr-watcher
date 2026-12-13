@@ -273,14 +273,14 @@ export function KalshiBookPanel({
         <>
           <div className="mt-2 flex gap-3">
             <BookSide
-              title="Up"
+              title="▲ Up"
               color={UP}
               asks={book.upAsks}
               bids={book.upBids}
               maxQty={maxQty}
             />
             <BookSide
-              title="Down"
+              title="▼ Down"
               color={DOWN}
               asks={book.downAsks}
               bids={book.downBids}
@@ -323,6 +323,7 @@ export interface PastCycle {
   right: boolean | null; // call matched the result
   flipAtMin?: number | null; // minute the locked call first flipped, when known
   satOut?: boolean; // window sat out at the lock check — no call at all
+  satOutReason?: "flip" | "thin"; // why it sat out, when known
 }
 
 export function PastCyclesPanel({
@@ -379,14 +380,16 @@ export function PastCyclesPanel({
                         background: `color-mix(in srgb, ${c.result === "up" ? UP : DOWN} 16%, transparent)`,
                       }}
                     >
-                      {c.result === "up" ? "UP" : "DOWN"}
+                      {c.result === "up" ? "▲ UP" : "▼ DOWN"}
                     </span>
                   </td>
                   <td className="py-1.5 text-xs text-[var(--dim)]">
                     {c.call == null ? (
                       c.satOut ? (
                         <span style={{ color: "var(--warn)" }}>
-                          sat out — too flippy
+                          {c.satOutReason === "thin"
+                            ? "sat out — too thin"
+                            : "sat out — too flippy"}
                         </span>
                       ) : (
                         "—"
@@ -399,7 +402,7 @@ export function PastCyclesPanel({
                             color: c.call === "up" ? UP : DOWN,
                           }}
                         >
-                          {c.call === "up" ? "UP" : "DOWN"}
+                          {c.call === "up" ? "▲ UP" : "▼ DOWN"}
                         </span>{" "}
                         {c.right ? "· right" : "· wrong"}
                         {c.held === false

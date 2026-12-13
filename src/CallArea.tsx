@@ -104,6 +104,8 @@ function CallBadge({
   lockStatus = "pending",
   leanPct = 50,
   paused = false,
+  stale = false,
+  thin = null,
   dir = null,
   lockConfidence = null,
 }: {
@@ -119,6 +121,10 @@ function CallBadge({
   leanPct?: number;
   /** Feed is paused (market closed): no lean or call on a paused feed. */
   paused?: boolean;
+  /** Feed is stale (not answering): block the call loudly. */
+  stale?: boolean;
+  /** Market too thin to call right now (wide spread / low volume). */
+  thin?: "spread" | "volume" | null;
   /**
    * The confirmed (displayed) call direction, from on-device
    * learning. Once locked, the badge shows this — it only changes
@@ -129,6 +135,56 @@ function CallBadge({
   /** Confidence frozen at the lock, shown on the CALL badge. */
   lockConfidence?: number | null;
 }) {
+  if (stale && !paused) {
+    return (
+      <div
+        role="alert"
+        className={`flex items-center gap-2 rounded-lg font-mono font-bold ${
+          big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
+        }`}
+        style={{
+          color: "var(--warn)",
+          background:
+            "color-mix(in srgb, var(--warn) 16%, transparent)",
+          border: "2px solid var(--warn)",
+        }}
+      >
+        <TriangleAlert size={big ? 24 : 17} aria-hidden />
+        <span>⚠ STALE DATA — not live, no call</span>
+      </div>
+    );
+  }
+  if (a.ready && thin != null && lockStatus !== "locked" && !paused) {
+    const leanDir = a.direction === "down" ? "down" : "up";
+    return (
+      <div
+        className={`rounded-lg font-mono font-bold ${
+          big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
+        }`}
+        style={{
+          color: "var(--dim)",
+          background:
+            "color-mix(in srgb, var(--dim) 10%, transparent)",
+          border:
+            "1px dashed color-mix(in srgb, var(--dim) 55%, transparent)",
+        }}
+        aria-live="off"
+      >
+        <div className="flex items-center gap-2">
+          <TriangleAlert size={big ? 24 : 17} aria-hidden />
+          <span>
+            Too thin to call —{" "}
+            {thin === "spread" ? "wide spread" : "low volume"}
+          </span>
+        </div>
+        <div className="mt-1 font-sans text-xs font-normal opacity-75">
+          Lean would be {leanPct}% {leanDir === "up" ? "▲ UP" : "▼ DOWN"},
+          but almost nobody is trading this contract, so we make no
+          call.
+        </div>
+      </div>
+    );
+  }
   if (a.ready && paused) {
     return (
       <div
@@ -168,7 +224,8 @@ function CallBadge({
       >
         <DirIcon d={leanDir} size={big ? 26 : 18} />
         <span>
-          {leanPct}% chance this ends {leanDir === "up" ? "UP" : "DOWN"}
+          {leanPct}% chance this ends{" "}
+          {leanDir === "up" ? "▲ UP" : "▼ DOWN"}
         </span>
         <span className="ml-auto font-sans text-xs font-normal opacity-80">
           lean
@@ -179,8 +236,8 @@ function CallBadge({
   const label = !a.ready
     ? "Still gathering candles…"
     : (dir ?? a.direction) === "up"
-      ? "CALL: UP"
-      : "CALL: DOWN";
+      ? "CALL: ▲ UP"
+      : "CALL: ▼ DOWN";
   const shownDir = dir ?? a.direction;
   const conf = lockConfidence ?? a.confidence;
   return (
@@ -294,6 +351,9 @@ export function CallArea({
   display = null,
   hold = null,
   marketTime = null,
+  stale = false,
+  thin = null,
+  receipt = null,
 }: {
   a: Analysis;
   big?: boolean;
@@ -307,6 +367,12 @@ export function CallArea({
   hold?: string | null;
   /** Last trade time, epoch seconds — decides the paused state. */
   marketTime?: number | null;
+  /** Feed stale (not answering): block lean/call loudly. */
+  stale?: boolean;
+  /** Market too thin to call right now. */
+  thin?: "spread" | "volume" | null;
+  /** Receipts line (calibration track record), when available. */
+  receipt?: string | null;
 }) {
   const nowSec = useNowSec();
   const lockIn = a.ready ? lockCheckInSec(nowSec) : null;
@@ -321,14 +387,25 @@ export function CallArea({
         lockStatus={lockStatus}
         leanPct={leanDisplayPct(a, nowSec)}
         paused={paused}
+        stale={stale}
+        thin={thin}
         dir={lockStatus === "locked" ? (display?.direction ?? null) : null}
         lockConfidence={display?.lockConfidence ?? null}
       />
-      {!paused && <ProbLine a={a} />}
+      {!paused && !stale && <ProbLine a={a} />}
+      {!paused && !stale && receipt && (
+        <p className="mt-1 text-xs text-[var(--dim)]">{receipt}</p>
+      )}
       {paused ? (
         <p className="mt-2 text-xs text-[var(--dim)]">
           The market is closed right now, so there is no lean. It
           wakes up on its own when trading starts again.
+        </p>
+      ) : stale ? (
+        <p className="mt-2 text-sm font-medium" style={{ color: WARN }}>
+          The live feed stopped answering, so these numbers are the
+          last ones received — not live. No lean and no call until it
+          reconnects.
         </p>
       ) : lockStatus === "pending" ? (
         <>
@@ -343,15 +420,16 @@ export function CallArea({
       ) : lockStatus === "sat-out" ? (
         <>
           <p className="mt-2 text-sm font-medium">
-            No call this window — too likely to flip.
-            {display?.lockFlipRisk != null && (
-              <span className="font-normal text-[var(--dim)]">
-                {" "}
-                Flip risk was {display.lockFlipRisk} at the 7-minute
-                check, so we sat this one out. The lean above keeps
-                updating until the window ends.
-              </span>
-            )}
+            {display?.lockReason === "thin"
+              ? "No call this window — too thin to call."
+              : "No call this window — too likely to flip."}
+            <span className="font-normal text-[var(--dim)]">
+              {display?.lockReason === "thin"
+                ? " At the 7-minute check the spread was too wide or too few contracts had traded, so we sat this one out. The lean above keeps updating until the window ends."
+                : display?.lockFlipRisk != null
+                  ? ` Flip risk was ${display.lockFlipRisk} at the 7-minute check, so we sat this one out. The lean above keeps updating until the window ends.`
+                  : ""}
+            </span>
           </p>
           <FlipWarning
             a={a}

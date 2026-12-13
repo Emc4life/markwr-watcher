@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
@@ -16,12 +25,20 @@ import {
 import { fetchDetail, fetchMarkets, type DetailData, type MarketData } from "./api";
 import { withYesHistory } from "./kalshi";
 import { analyze, type Analysis } from "./analysis";
-import {
-  DetailChart,
-  type ChartMarker,
-  type ChartPanel,
-  type CrossMark,
+import type {
+  ChartMarker,
+  ChartPanel,
+  CrossMark,
 } from "./DetailChart";
+
+// The detail chart and Leaders view are heavy and only needed after
+// a tap — lazy-load them so the first screen (the cards) is light.
+const DetailChart = lazy(() =>
+  import("./DetailChart").then((m) => ({ default: m.DetailChart })),
+);
+const LeadersView = lazy(() =>
+  import("./LeadersView").then((m) => ({ default: m.LeadersView })),
+);
 import {
   BigCards,
   IndicatorsMenu,
@@ -52,7 +69,6 @@ import {
   lockCheckInSec,
   useNowSec,
 } from "./CallArea";
-import { LeadersView } from "./LeadersView";
 import { DonateButton, Welcome } from "./Welcome";
 import {
   accuracyByConfidence,
@@ -61,11 +77,13 @@ import {
   kalshiSignal,
   learningNote,
   liveCandles,
+  receiptLine,
   scoreboardLine,
   scorecardLine,
   sharedAccuracy,
   sharedHoldLine,
   sharedScorecardLine,
+  thinReason,
   useCallLearning,
   useSharedStats,
   type ConfirmedCall,
@@ -119,12 +137,41 @@ function topReasons(a: Analysis): string[] {
     .map((x) => x.r);
 }
 
-function Meter({ value, color }: { value: number; color: string }) {
+/**
+ * Is this market's Kalshi contract too thin to call right now?
+ * Spread is judged any time; volume only from minute 2 onward, so
+ * the opening seconds (naturally quiet) don't read as thin. The
+ * lock check itself is at minute 7, where both are judged.
+ */
+function thinFor(
+  m: MarketData,
+  nowSec: number,
+): "spread" | "volume" | null {
+  const k = m.kalshi;
+  if (!k || k.yesPrice == null) return null;
+  const spread =
+    k.yesBid != null && k.yesBid > 0 && k.yesAsk != null && k.yesAsk > 0
+      ? k.yesAsk - k.yesBid
+      : null;
+  const elapsed = nowSec - Math.floor(nowSec / 900) * 900;
+  return thinReason(spread, elapsed >= 120 ? k.volume : null);
+}
+
+function Meter({
+  value,
+  color,
+  label,
+}: {
+  value: number;
+  color: string;
+  label: string;
+}) {
   return (
     <div
       className="h-2.5 w-full overflow-hidden rounded-full"
       style={{ background: "var(--border)" }}
       role="progressbar"
+      aria-label={label}
       aria-valuenow={Math.round(value)}
       aria-valuemin={0}
       aria-valuemax={100}
@@ -156,7 +203,9 @@ function MarketClock({
   const closesIn = boundary - nowSec;
   const elapsedPct = ((900 - closesIn) / 900) * 100;
   const paused = markets.filter(
-    (m) => m.marketTime == null || nowSec - m.marketTime > 180,
+    (m) =>
+      m.kind === "crypto" &&
+      (m.marketTime == null || nowSec - m.marketTime > 180),
   );
   return (
     <section
@@ -282,7 +331,13 @@ function PctPills({
     ? Math.max(1, Math.min(99, Math.round(50 + a.score * 50)))
     : 50;
   const downPct = 100 - upPct;
-  const pill = (pct: number, filled: boolean, color: string, label: string) => (
+  const pill = (
+    pct: number,
+    filled: boolean,
+    color: string,
+    label: string,
+    arrow: string,
+  ) => (
     <span
       className="flex-1 rounded-full py-1.5 text-center font-mono text-sm font-bold transition-all duration-700"
       style={
@@ -293,15 +348,18 @@ function PctPills({
               border: `1px solid color-mix(in srgb, ${color} 45%, transparent)`,
             }
       }
+      role="img"
       aria-label={`${label} ${pct}%`}
     >
-      {pct}%
+      <span aria-hidden>
+        {arrow} {pct}%
+      </span>
     </span>
   );
   return (
     <div className="flex gap-2">
-      {pill(upPct, a.ready && fav === "up", UP, "Chance this candle closes up:")}
-      {pill(downPct, a.ready && fav === "down", DOWN, "Chance this candle closes down:")}
+      {pill(upPct, a.ready && fav === "up", UP, "Chance this candle closes up:", "▲")}
+      {pill(downPct, a.ready && fav === "down", DOWN, "Chance this candle closes down:", "▼")}
     </div>
   );
 }
@@ -318,7 +376,13 @@ function KalshiPills({ k }: { k: KalshiData }) {
   if (k.yesPrice == null) return null;
   const upPct = Math.max(0, Math.min(100, Math.round(k.yesPrice)));
   const downPct = 100 - upPct;
-  const pill = (pct: number, filled: boolean, color: string, label: string) => (
+  const pill = (
+    pct: number,
+    filled: boolean,
+    color: string,
+    label: string,
+    arrow: string,
+  ) => (
     <span
       className="flex-1 rounded-full py-1.5 text-center font-mono text-sm font-bold transition-all duration-700"
       style={
@@ -329,16 +393,19 @@ function KalshiPills({ k }: { k: KalshiData }) {
               border: `1px solid color-mix(in srgb, ${color} 45%, transparent)`,
             }
       }
+      role="img"
       aria-label={`${label} ${pct}%`}
     >
-      {pct}%
+      <span aria-hidden>
+        {arrow} {pct}%
+      </span>
     </span>
   );
   return (
     <div>
       <div className="flex gap-2">
-        {pill(upPct, upPct >= 50, UP, "Kalshi chance this window closes up:")}
-        {pill(downPct, downPct > 50, DOWN, "Kalshi chance this window closes down:")}
+        {pill(upPct, upPct >= 50, UP, "Kalshi chance this window closes up:", "▲")}
+        {pill(downPct, downPct > 50, DOWN, "Kalshi chance this window closes down:", "▼")}
       </div>
       <div className="mt-1 text-right font-mono text-[11px] text-[var(--dim)]">
         Kalshi live odds{k.stale ? " · last received" : ""}
@@ -382,8 +449,8 @@ function KalshiLine({ m }: { m: MarketData }) {
             className="font-mono text-xs font-semibold transition-colors duration-500"
             style={{ color: yc >= 0 ? UP : DOWN }}
           >
-            {yc >= 0 ? "up" : "down"} {fmtCents(Math.abs(yc))} since this
-            15 min began
+            {yc >= 0 ? "▲ up" : "▼ down"} {fmtCents(Math.abs(yc))} since
+            this 15 min began
           </span>
         )}
         {!moved && k.yesPrice != null && (
@@ -394,6 +461,11 @@ function KalshiLine({ m }: { m: MarketData }) {
         {k.stale && (
           <span className="text-xs text-[var(--warn)]">
             showing the last numbers received
+          </span>
+        )}
+        {k.yesPriceSource === "last" && !k.stale && (
+          <span className="text-xs text-[var(--dim)]">
+            (last trade — no live two-sided quote)
           </span>
         )}
       </div>
@@ -407,7 +479,7 @@ function KalshiLine({ m }: { m: MarketData }) {
               className="font-semibold transition-colors duration-500"
               style={{ color: kMove >= 0 ? UP : DOWN }}
             >
-              {kMove >= 0 ? "above" : "below"} it by $
+              {kMove >= 0 ? "▲ above" : "▼ below"} it by $
               {fmtPrice(m.symbol, Math.abs(kMove))}
             </span>
           </>
@@ -491,6 +563,13 @@ function KalshiPanelBody({
           this bet runs {fmtTime(k.openTime)} – {fmtTimeSec(k.closeTime)}
         </span>
       </div>
+      {k.yesPriceSource === "last" && (
+        <p className="mt-1.5 rounded-lg bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--text)]">
+          Honest label: there is no live two-sided quote right now, so
+          the Yes price above is the <strong>last trade</strong> — in a
+          thin market that can be minutes old. Treat it gently.
+        </p>
+      )}
       <p className="mt-1.5 text-sm text-[var(--text)]">
         A Yes ticket costs {fmtCents(k.yesPrice)} right now. If the price
         ends this 15 minutes above Kalshi's target, the ticket pays $1.
@@ -685,6 +764,7 @@ const MarketCard = memo(function MarketCard({
   onSelect,
   display = null,
   hold = null,
+  shared = null,
 }: {
   m: MarketData;
   onSelect: (symbol: string) => void;
@@ -692,6 +772,8 @@ const MarketCard = memo(function MarketCard({
   display?: ConfirmedCall | null;
   /** The learned hold line for this market, or the still-learning note. */
   hold?: string | null;
+  /** Shared stats for the receipts line (quoted only at n>=30). */
+  shared?: SharedStats | null;
 }) {
   const candles = useMemo(() => liveCandles(m), [m]);
   const a = useMemo(
@@ -710,6 +792,16 @@ const MarketCard = memo(function MarketCard({
   const move =
     m.price != null && target != null ? m.price - target : null;
   const moveUp = (move ?? 0) >= 0;
+  const nowSecCard = Math.floor(Date.now() / 1000);
+  const thin = thinFor(m, nowSecCard);
+  const staleFeed = m.stale || (m.kalshi?.stale ?? false);
+  const receipt = a.ready
+    ? receiptLine(
+        shared,
+        a.direction === "down" ? "down" : "up",
+        a.leanPct,
+      )
+    : null;
 
   return (
     <button
@@ -764,7 +856,10 @@ const MarketCard = memo(function MarketCard({
             <Sparkline candles={candles.slice(-40)} color={m.accent} />
           </div>
 
-          <div className="mt-2">
+          <div
+            className="mt-2"
+            style={staleFeed ? { opacity: 0.45 } : undefined}
+          >
             {m.kalshi?.yesPrice != null ? (
               <KalshiPills k={m.kalshi} />
             ) : (
@@ -783,12 +878,20 @@ const MarketCard = memo(function MarketCard({
               display={display}
               hold={hold}
               marketTime={m.marketTime}
+              stale={staleFeed}
+              thin={thin}
+              receipt={receipt?.sufficient ? receipt.text : null}
             />
           </div>
 
           <CardFooter m={m} />
           {m.stale && (
-            <p className="mt-1 text-xs text-[var(--warn)]">{m.error}</p>
+            <p
+              role="alert"
+              className="mt-2 rounded-lg border-2 border-[var(--warn)] px-3 py-2 text-sm font-semibold text-[var(--warn)]"
+            >
+              ⚠ {m.error} Numbers above are not live.
+            </p>
           )}
         </>
       )}
@@ -911,6 +1014,8 @@ function MarketDetail({
   const elapsed = nowSec - windowStart;
   const feedAge = m.marketTime != null ? nowSec - m.marketTime : Infinity;
   const paused = feedAge > 180;
+  const staleFeed = !paused && (m.stale || (m.kalshi?.stale ?? false));
+  const thin = paused ? null : thinFor(m, nowSec);
   const closesIn = paused ? null : windowStart + 900 - nowSec;
   const dayUp = (m.dayChangePct ?? 0) >= 0;
   const lastCandle = candles[candles.length - 1];
@@ -1334,6 +1439,10 @@ function MarketDetail({
       : "";
   const plainSentence = paused
     ? `${m.name} is paused — the market is closed right now, so there's no lean. It wakes up on its own when trading starts again.`
+    : staleFeed
+      ? `⚠ Stale data — the live feed for ${m.name} stopped answering, so there is no lean and no call until it reconnects. The numbers below are the last ones received, not live.`
+      : thin != null && lockStatus !== "locked"
+        ? `Too thin to call — ${thin === "spread" ? "the bid-ask spread is too wide" : "too few contracts have traded"} on ${m.name} right now, so we make no call this window. The lean would be ${effDir === "up" ? "UP" : "DOWN"}, ${leanPct}%, shown grayed below.${kalshiClause}`
     : !a.ready
       ? `Still gathering candles for ${m.name} — the read firms up after about 30 candles.`
       : lockStatus === "pending"
@@ -1410,11 +1519,13 @@ function MarketDetail({
         .filter((o) => o.s === m.symbol)
         .map((o) => [o.w, o]),
     );
-    const satOutSet = new Set<number>([
-      ...(shared?.satOutRecent?.[m.symbol] ?? []).map((r) => r.w),
+    const satOutMap = new Map<number, "flip" | "thin">([
+      ...(shared?.satOutRecent?.[m.symbol] ?? []).map(
+        (r) => [r.w, r.reason ?? "flip"] as const,
+      ),
       ...(learning.satOuts ?? [])
         .filter((o) => o.s === m.symbol)
-        .map((o) => o.w),
+        .map((o) => [o.w, o.reason ?? "flip"] as const),
     ]);
     return candles
       .filter((c) => c.t < windowStart && c.c !== c.o)
@@ -1434,7 +1545,8 @@ function MarketDetail({
           held: rec ? rec.first === rec.final : null,
           right: rec ? rec.first === rec.out : null,
           flipAtMin,
-          satOut: !rec && satOutSet.has(c.t),
+          satOut: !rec && satOutMap.has(c.t),
+          satOutReason: satOutMap.get(c.t),
         };
       });
   }, [candles, windowStart, shared, learning, m.symbol, detail]);
@@ -1523,14 +1635,22 @@ function MarketDetail({
             <span className="font-mono text-sm font-bold text-[var(--dim)]">
               PAUSED
             </span>
+          ) : staleFeed ? (
+            <span className="font-mono text-sm font-bold text-[var(--warn)]">
+              ⚠ STALE — no call
+            </span>
+          ) : thin != null && lockStatus !== "locked" ? (
+            <span className="font-mono text-sm font-bold text-[var(--dim)]">
+              TOO THIN — no call
+            </span>
           ) : a.ready ? (
             <span
               className="font-mono text-sm font-bold"
               style={{ color: dirColor(effDir) }}
             >
               {lockStatus === "locked"
-                ? `CALL: ${effDir === "up" ? "UP" : "DOWN"}`
-                : `${leanPct}% ${effDir === "up" ? "UP" : "DOWN"}`}
+                ? `CALL: ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`
+                : `${leanPct}% ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`}
             </span>
           ) : null}
           <span className="ml-auto flex items-center gap-3 font-mono text-sm text-[var(--dim)]">
@@ -1585,11 +1705,20 @@ function MarketDetail({
       {trackRecord && (
         <p className="mt-1 text-sm text-[var(--dim)]">{trackRecord}</p>
       )}
+      {a.ready && !paused && !staleFeed && (
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          {receiptLine(shared, effDir, leanPct).text}
+        </p>
+      )}
 
       {m.stale && (
-        <p className="mt-2 rounded-lg border border-[var(--warn)] px-3 py-2 text-sm text-[var(--warn)]">
-          {m.error} Last data received{" "}
-          {m.asOf ? fmtTimeSec(Date.parse(m.asOf) / 1000) : "—"}.
+        <p
+          role="alert"
+          className="mt-2 rounded-lg border-2 border-[var(--warn)] px-3 py-2 text-sm font-semibold text-[var(--warn)]"
+        >
+          ⚠ {m.error} Last data received{" "}
+          {m.asOf ? fmtTimeSec(Date.parse(m.asOf) / 1000) : "—"}. No
+          lean and no call while the feed is stale.
         </p>
       )}
 
@@ -1600,6 +1729,8 @@ function MarketDetail({
           display={display}
           hold={hold}
           marketTime={m.marketTime}
+          stale={staleFeed}
+          thin={thin}
         />
       </div>
 
@@ -1673,6 +1804,13 @@ function MarketDetail({
             )}
           </p>
         )}
+        <Suspense
+          fallback={
+            <p className="px-2 py-8 text-center font-mono text-sm text-[var(--dim)]">
+              Loading chart…
+            </p>
+          }
+        >
         <DetailChart
           key={`${m.symbol}-${effTimeframe}`}
           symbol={m.symbol}
@@ -1698,6 +1836,7 @@ function MarketDetail({
           prevResult={prevResult}
           panels={panels}
         />
+        </Suspense>
         <div className="flex flex-wrap gap-x-4 gap-y-1 px-2 pb-1 font-mono text-xs text-[var(--dim)]">
           {toggles.ema && (
             <>
@@ -1749,11 +1888,11 @@ function MarketDetail({
             <p className="text-base text-[var(--text)]">
               Kalshi chance{" "}
               <span className="font-bold" style={{ color: UP }}>
-                Up {Math.round(yesNow)}%
+                ▲ Up {Math.round(yesNow)}%
               </span>{" "}
               ·{" "}
               <span className="font-bold" style={{ color: DOWN }}>
-                Down {100 - Math.round(yesNow)}%
+                ▼ Down {100 - Math.round(yesNow)}%
               </span>
             </p>
           ) : (
@@ -1817,11 +1956,15 @@ function MarketDetail({
         callLabel={
           paused
             ? "PAUSED"
-            : !a.ready
-              ? "—"
-              : lockStatus !== "locked"
-                ? `${leanPct}% ${effDir === "up" ? "UP" : "DOWN"}`
-                : `CALL: ${effDir === "up" ? "UP" : "DOWN"}`
+            : staleFeed
+              ? "⚠ STALE"
+              : thin != null && lockStatus !== "locked"
+                ? "TOO THIN"
+                : !a.ready
+                  ? "—"
+                  : lockStatus !== "locked"
+                    ? `${leanPct}% ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`
+                    : `CALL: ${effDir === "up" ? "▲ UP" : "▼ DOWN"}`
         }
         callColor={paused || !a.ready ? "var(--dim)" : dirColor(effDir)}
         callSub={callSub}
@@ -1974,6 +2117,7 @@ function MarketDetail({
         <div className="mt-1.5">
           <Meter
             value={a.flipRisk}
+            label={`Flip risk ${a.flipRisk} out of 100`}
             color={a.flipRisk >= 65 ? DOWN : a.flipRisk >= 40 ? WARN : UP}
           />
         </div>
@@ -2066,6 +2210,7 @@ function MarketDetail({
           <div className="mt-1.5">
             <Meter
               value={a.bounceScore}
+              label={`Bounce signs ${a.bounceScore} percent showing`}
               color={
                 a.bounceScore >= 50
                   ? UP
@@ -2223,10 +2368,20 @@ export function App() {
     sharedHoldLine(shared, symbol) ??
     holdLine(learning, symbol) ??
     learningNote(learning, symbol);
-  const visible =
+  // Commodity cards hide while their contracts aren't trading
+  // (exchange closed): a wall of PAUSED cards helps nobody. A plain
+  // note names what's closed instead. They return on their own
+  // when trading resumes.
+  const closedCommodities = markets.filter(
+    (x) =>
+      x.kind === "commodity" &&
+      (x.marketTime == null || nowSec - x.marketTime > 180),
+  );
+  const visible = (
     tab === "all" || tab === "leaders"
       ? markets
-      : markets.filter((x) => x.kind === tab);
+      : markets.filter((x) => x.kind === tab)
+  ).filter((x) => !closedCommodities.includes(x));
   const selectedMarket = selected
     ? markets.find((x) => x.symbol === selected)
     : undefined;
@@ -2345,7 +2500,15 @@ export function App() {
               })}
             </div>
             {tab === "leaders" ? (
-              <LeadersView nowSec={nowSec} onSelect={handleSelect} />
+              <Suspense
+                fallback={
+                  <p className="py-16 text-center font-mono text-sm text-[var(--dim)]">
+                    Loading the Leaders race…
+                  </p>
+                }
+              >
+                <LeadersView nowSec={nowSec} onSelect={handleSelect} />
+              </Suspense>
             ) : query.isPending ? (
               <div className="py-16 text-center">
                 <p className="font-mono text-sm text-[var(--dim)]">
@@ -2370,6 +2533,16 @@ export function App() {
               </div>
             ) : (
               <>
+            {closedCommodities.length > 0 && tab !== "crypto" && (
+              <p className="mb-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--dim)]">
+                <span className="font-semibold text-[var(--text)]">
+                  Commodities are closed right now
+                </span>{" "}
+                — {closedCommodities.map((x) => x.name).join(", ")}.
+                Their cards come back on their own when futures trading
+                resumes (usually Sunday evening US time).
+              </p>
+            )}
             <div className="grid grid-cols-1 gap-3 min-[480px]:grid-cols-2 xl:grid-cols-3">
               {visible.map((m) => (
                 <MarketCard
@@ -2378,6 +2551,7 @@ export function App() {
                   onSelect={handleSelect}
                   display={confirmed.get(m.symbol) ?? null}
                   hold={holdFor(m.symbol)}
+                  shared={shared}
                 />
               ))}
             </div>

@@ -21,6 +21,8 @@
 // 15-minute candles behind past winners are cached 60s since they
 // only change on quarter-hour boundaries.
 
+import { yesPriceFromBook } from "./kalshi-candles.js";
+
 const KALSHI_BASE = "https://api.elections.kalshi.com/trade-api/v2";
 const LEADER_SERIES = "KXCRYPTOLEAD15M";
 const CACHE_TTL_MS = 9_000;
@@ -86,7 +88,7 @@ export interface PastLeader {
 export interface LeaderKalshiOutcome {
   code: string;
   ticker: string;
-  yesPrice: number | null; // cents: last trade, else bid/ask midpoint
+  yesPrice: number | null; // cents: bid/ask midpoint, else last trade
   yesBid: number | null; // cents
   yesAsk: number | null; // cents
   lastPrice: number | null; // cents
@@ -357,15 +359,9 @@ async function fetchKalshiLeader(
     const yesBid = num(r.yes_bid_dollars);
     const yesAsk = num(r.yes_ask_dollars);
     const last = num(r.last_price_dollars);
-    // Same convention as the cards: last trade when there is one,
-    // else the bid/ask midpoint — but only when both sides are real
-    // (a 0¢ bid is no bid, and averaging it in would invent a price).
-    const yesDollars =
-      last != null && last > 0
-        ? last
-        : yesBid != null && yesBid > 0 && yesAsk != null && yesAsk > 0
-          ? (yesBid + yesAsk) / 2
-          : null;
+    // Same convention as the cards: bid/ask midpoint when both
+    // sides are real (a 0¢ bid is no bid), else the last trade.
+    const { price: yesDollars } = yesPriceFromBook(yesBid, yesAsk, last);
     const volume = num(r.volume_fp);
     if (volume != null) {
       totalVolume += volume;

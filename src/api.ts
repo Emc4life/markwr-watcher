@@ -22,7 +22,8 @@ export interface Candle {
 export interface KalshiContract {
   ticker: string;
   targetPrice: number | null; // floor strike: the price to beat
-  yesPrice: number | null; // cents, 0–100
+  yesPrice: number | null; // cents, 0–100 — bid/ask midpoint, else last trade
+  yesPriceSource?: "midpoint" | "last" | null;
   yesBid: number | null; // cents
   yesAsk: number | null; // cents
   openTime: number | null; // epoch seconds
@@ -95,7 +96,8 @@ export interface DetailBar {
 export interface DetailKalshi {
   ticker: string;
   strike: number | null;
-  yesPrice: number | null; // cents
+  yesPrice: number | null; // cents — bid/ask midpoint, else last trade
+  yesPriceSource?: "midpoint" | "last" | null;
   yesBid: number | null;
   yesAsk: number | null;
   openTime: number | null;

@@ -44,10 +44,17 @@ export const MODEL_VERSION = "level-v1-2026-12-13";
 
 /** The live Kalshi signal the server returns for a market, if any. */
 export interface KalshiSignal {
-  yesPrice: number | null; // cents, 0–100
+  yesPrice: number | null; // cents, 0–100 — bid/ask midpoint when both sides exist, else last trade
   yesStart: number | null; // Yes price at the window start, cents
   yesChange: number | null; // cents, live Yes − yesStart
   yesTrend: "up" | "down" | "flat" | null; // movement over this window
+  // Book facts for thin-market checks and honest source labeling
+  // (additive; older payloads may not carry them).
+  yesBid?: number | null; // cents
+  yesAsk?: number | null; // cents
+  yesSpread?: number | null; // cents, ask − bid
+  yesVolume?: number | null; // contracts traded this window
+  yesPriceSource?: "midpoint" | "last" | null;
 }
 
 export interface SignalCheck {

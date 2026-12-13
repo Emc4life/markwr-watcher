@@ -14,6 +14,11 @@ Live 15-minute candlestick charts and up/down calls for crypto and commodity mar
 - The lean and the call start from the **Kalshi Yes price level** — the price is the market's probability (80¢ = Kalshi says 80% Up) — adjusted by a capped trend edge from the price chart (trend lines, push score, momentum, last 5 closed candles; composite score × 10, max ±10 points, adjusted probability clamped to 2–98%). Cards show both numbers: `Kalshi market says 80% Up · our chart read 74% Up`. The Yes price's movement this window (from the true window-start price, read server-side from the contract's 1-minute candlesticks) is shown as information only. With no live Kalshi price, the read falls back to the trend alone and says so. (Switched to the level model Dec 13, 2026; earlier calls followed Yes movement, so the track record mixes both during the transition.) Flip risk comes from the adjusted probability's distance from 50%, time remaining, recent Yes movement magnitude, and trend-exhaustion warning signs.
 - **The lock check comes 7 minutes into the window.** Before that, the card shows the probability lean with a countdown to the check. A sat-out window never locks later.
 - **Flip warning**: whenever flip risk is 40 or higher — during the lean, after a lock, or in a sat-out window — the card and detail view say so in plain words (`the lean could flip to DOWN soon`). Past Cycles shows when a locked call flipped (reconstructed minute by minute, precise to about a minute) and marks sat-out windows. Hold/accuracy rates describe locked windows only, and the stats count sat-out windows separately. In a downtrend, the detail view also scores whether a bounce back up is setting up.
+- The Yes price shown is the **bid/ask midpoint** when both sides of the book are real (a 0¢ bid is no bid); the last trade is only a fallback and is labeled as such in the detail view. The recorder reconstructs the same midpoint from candlestick bid/ask closes.
+- **Too thin to call:** a contract with a spread over 10¢ or fewer than 100 contracts traded this window gets no call — the card says so plainly and the lean shows grayed. Sat-out windows record the reason (`thin` vs flip risk).
+- **Stale data blocks calls loudly:** if a feed stops answering, the card shows a big STALE banner and no lean/call numbers are presented as live.
+- **Receipts:** cards and the detail view quote the scoreboard calibration for the current lean's decile ("when we said 70–80% UP, it ended UP X% of the time, out of N windows") once at least 30 finished windows are in that bucket; before that they say how many have been collected.
+- Commodity cards hide while their contracts aren't trading, with a plain note naming what's closed; they return when futures trading resumes.
 - Data refreshes every 10 seconds; the candle-close countdown ticks every second.
 - The **Leaders** tab follows Kalshi's Crypto Leader race: BTC, ETH, SOL, XRP and HYPE compete for the highest % gain in each 15-minute window. It shows the live race lines, the leader and margin, our model's probability that each coin finishes in front next to Kalshi's live Yes price, and who won the last 10 windows. Our probability is a correlated Monte Carlo: it replays the rest of the window 4,000 times using each coin's recent one-minute volatility and how the coins move together (no drift assumed), with the time left adjusted for Kalshi settling on the average price over the final minute.
 - Tap any market for the full detail view: a plain-words summary and the call's track record up top, then a live chart (1m / 5m / 15m candles, pinch/scroll to zoom, drag to pan) with toggleable indicators (EMA 9/21, Bollinger Bands, SuperTrend, RSI, MACD, Stochastic, Squeeze Momentum, WaveTrend), the strike line with crossed-strike diamonds, LEANING / LOCKED markers showing where the lean and the locked call stood (no LOCKED marker in a sat-out window), Kalshi volume and chance-of-Up panels, the live Kalshi order book, the last 10 finished windows with our call next to each result, a call-stability score, and every number explained in short, plain sentences.
@@ -26,7 +31,7 @@ Live 15-minute candlestick charts and up/down calls for crypto and commodity mar
 
 ## Live site
 
-**https://market-watcher-stagelab.vercel.app/** — deployed on Vercel (free tier), under the StageLab team. Open it in Safari on your iPhone, tap Share → Add to Home Screen, and it installs as a full-screen app.
+**https://market-watcher-stagelab.vercel.app/** — deployed on Vercel. Open it in Safari on your iPhone, tap Share → Add to Home Screen, and it installs as a full-screen app.
 
 ## Deploy it
 
@@ -55,6 +60,19 @@ Then open the printed localhost URL. The dev server proxies nothing — the brow
 vercel dev
 ```
 
+## Tests
+
+```bash
+npx tsx scripts/test-lock.ts        # 7-minute lock / sat-out rules
+npx tsx scripts/test-level.ts       # Yes-level model
+npx tsx scripts/test-yes-start.ts   # window-start Yes price
+npx tsx scripts/test-scoreboard.ts  # Brier scoreboard math
+npx tsx scripts/test-phase23.ts     # midpoint pricing, thin markets, receipts
+npx tsx scripts/test-golden.ts      # saved real windows with known answers
+```
+
+GitHub Actions runs these plus the production build on every push.
+
 ## Verify the live data
 
 ```bash
@@ -71,11 +89,11 @@ Calls the real Yahoo and Kalshi APIs for all 17 markets and runs the call logic 
 - `public/` — PWA manifest and app icons (the PNG icons are generated from `scripts/icons.base64.json` at build time so the repo stays text-only)
 - `vercel.json` — Vite preset for Vercel
 
-## A note on the other copy
-
-This standalone site is a port of a private copy that still lives inside the Muse app. The private copy keeps working exactly as before; this repo is the public, shareable one.
-
 Calls are a reading of the charts, not financial advice.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
 
 ## Scoreboard (since 2026-12-13)
 
