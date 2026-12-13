@@ -140,3 +140,82 @@ export async function fetchDetail(symbol: string): Promise<DetailData> {
   }
   return (await res.json()) as DetailData;
 }
+
+// --- Leaders view (/api/leaders) --------------------------------------
+// Kalshi's Crypto Leader race: BTC, ETH, SOL, XRP and HYPE compete
+// for the highest % gain in each 15-minute window. The endpoint
+// returns each coin's live race (% change from the window open),
+// aligned 1-minute closes for the probability model, past winners,
+// and Kalshi's live Yes price per coin.
+
+export interface LeaderBar {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number | null;
+}
+
+export interface LeaderCoin {
+  code: string;
+  name: string;
+  symbol: string;
+  accent: string;
+  price: number | null;
+  marketTime: number | null;
+  basePrice: number | null;
+  currentPct: number | null;
+  minuteBars: LeaderBar[];
+  race: { t: number; pct: number }[];
+  error: string | null;
+}
+
+export interface PastLeader {
+  windowStart: number;
+  windowEnd: number;
+  winnerCode: string;
+  winnerName: string;
+  winningPct: number;
+  marginPct: number;
+  returns: Record<string, number>;
+}
+
+export interface LeaderKalshiOutcome {
+  code: string;
+  ticker: string;
+  yesPrice: number | null; // cents
+  yesBid: number | null;
+  yesAsk: number | null;
+  lastPrice: number | null;
+  volume: number | null;
+  openInterest: number | null;
+}
+
+export interface LeadersData {
+  serverTime: number;
+  windowStart: number;
+  windowEnd: number;
+  coins: LeaderCoin[];
+  history: { t: number; closes: (number | null)[] }[];
+  pastLeaders: PastLeader[];
+  kalshi: {
+    seriesTicker: string;
+    eventTicker: string;
+    openTime: number | null;
+    closeTime: number | null;
+    totalVolume: number | null;
+    outcomes: LeaderKalshiOutcome[];
+  } | null;
+  kalshiError: string | null;
+}
+
+export async function fetchLeaders(): Promise<LeadersData> {
+  const res = await fetch("/api/leaders", {
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    throw new Error(`Leaders feed returned HTTP ${res.status}`);
+  }
+  return (await res.json()) as LeadersData;
+}

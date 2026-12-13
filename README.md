@@ -15,13 +15,14 @@ Live 15-minute candlestick charts and up/down calls for crypto and commodity mar
 - **The hard call comes 5 minutes before the window closes** (10 minutes in). Before that, the card shows the probability lean with a countdown to the hard call.
 - **Flip detection**: if the call looks shaky, the card says so in plain words (`the call is not locked in — it could flip to DOWN soon`). In a downtrend, the detail view also scores whether a bounce back up is setting up.
 - Data refreshes every 10 seconds; the candle-close countdown ticks every second.
+- The **Leaders** tab follows Kalshi's Crypto Leader race: BTC, ETH, SOL, XRP and HYPE compete for the highest % gain in each 15-minute window. It shows the live race lines, the leader and margin, our model's probability that each coin finishes in front next to Kalshi's live Yes price, and who won the last 10 windows. Our probability is a correlated Monte Carlo: it replays the rest of the window 4,000 times using each coin's recent one-minute volatility and how the coins move together (no drift assumed), with the time left adjusted for Kalshi settling on the average price over the final minute.
 - Tap any market for the full detail view: a plain-words summary and the call's track record up top, then a live chart (1m / 5m / 15m candles, pinch/scroll to zoom, drag to pan) with toggleable indicators (EMA 9/21, Bollinger Bands, SuperTrend, RSI, MACD, Stochastic, Squeeze Momentum, WaveTrend), the strike line with crossed-strike diamonds, LEANING / LOCKED markers showing where the lean and the hard call stood, Kalshi volume and chance-of-Up panels, the live Kalshi order book, the last 10 finished windows with our call next to each result, a call-stability score, and every number explained in short, plain sentences.
 
 ## Data sources
 
 - Underlying prices and 15-minute candles: Yahoo Finance chart API.
-- Kalshi contracts: Kalshi's public market API (no key). Each market shows its matching live Kalshi 15-minute contract — Yes price, Kalshi's target, and the live move against it. The detail view also reads Kalshi's public 1-minute candlesticks (chance of Up + total contracts traded per minute) and the public order book.
-- Browsers cannot fetch Yahoo Finance directly (no CORS), so all data fetching runs in serverless functions (`api/markets.ts` for the cards, `api/detail.ts` for one market's detail view). The browser only calls those same-origin endpoints.
+- Kalshi contracts: Kalshi's public market API (no key). Each market shows its matching live Kalshi 15-minute contract — Yes price, Kalshi's target, and the live move against it. The detail view also reads Kalshi's public 1-minute candlesticks (chance of Up + total contracts traded per minute) and the public order book. The Leaders tab reads the `KXCRYPTOLEAD15M` series (one mutually exclusive event per window, five binary markets). Note Kalshi settles the race on CF Benchmarks prices averaged over the minute before the window start and end, while our live race lines use Yahoo prices from the window open, so tiny differences are possible.
+- Browsers cannot fetch Yahoo Finance directly (no CORS), so all data fetching runs in serverless functions (`api/markets.ts` for the cards, `api/detail.ts` for one market's detail view, `api/leaders.ts` for the Leaders race). The browser only calls those same-origin endpoints.
 
 ## Live site
 
@@ -66,6 +67,7 @@ Calls the real Yahoo and Kalshi APIs for all 17 markets and runs the call logic 
 
 - `src/` — the React app (cards, detail view, trend engine in `analysis.ts`, Kalshi window-movement merge in `kalshi.ts`)
 - `api/markets.ts` + `api/lib/markets.ts` — the serverless data endpoint (Yahoo + Kalshi fetching, in-memory caches)
+- `src/LeadersView.tsx` + `src/leaders-model.ts` + `api/leaders.ts` — the Crypto Leader race view, its Monte Carlo probability model, and its data endpoint
 - `public/` — PWA manifest and app icons (the PNG icons are generated from `scripts/icons.base64.json` at build time so the repo stays text-only)
 - `vercel.json` — Vite preset for Vercel
 

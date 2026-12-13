@@ -7,6 +7,7 @@ import {
   Heart,
   MousePointerClick,
   TrendingUp,
+  Trophy,
   X,
 } from "lucide-react";
 import { DONATE_URL } from "./donate";
@@ -60,6 +61,11 @@ const STEPS: Step[] = [
     icon: MousePointerClick,
     title: "Tap any market for the full story",
     body: "You get one plain sentence that sums it up, the call's track record, and a live chart (1-minute, 5-minute, or 15-minute candles) you can pinch, scroll, or drag to zoom — with indicators you can switch on and off, the strike line, Kalshi's order book, the last 10 finished windows, and the reasons behind the call. If a market says PAUSED, the exchange is closed for now. It wakes up on its own.",
+  },
+  {
+    icon: Trophy,
+    title: "The Leaders race",
+    body: "The Leaders tab follows Kalshi's Crypto Leader race: Bitcoin, Ethereum, Solana, XRP and HYPE compete for the biggest % gain in each 15 minutes. You get the live race lines, who is in front and by how much, our model's chance that each coin finishes first next to Kalshi's own price, and who won the last 10 windows.",
   },
   {
     icon: Heart,

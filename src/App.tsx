@@ -47,6 +47,7 @@ import {
   waveTrend,
 } from "./indicators";
 import { Sparkline } from "./Sparkline";
+import { LeadersView } from "./LeadersView";
 import { DonateButton, Welcome } from "./Welcome";
 import {
   accuracyByConfidence,
@@ -2334,7 +2335,7 @@ function MarketDetail({
     </div>
   );
 }
-type Tab = "all" | "crypto" | "commodity";
+type Tab = "all" | "crypto" | "commodity" | "leaders";
 
 /**
  * Merges each fresh Kalshi contract from /api/markets with the
@@ -2424,7 +2425,9 @@ export function App() {
     holdLine(learning, symbol) ??
     learningNote(learning, symbol);
   const visible =
-    tab === "all" ? markets : markets.filter((x) => x.kind === tab);
+    tab === "all" || tab === "leaders"
+      ? markets
+      : markets.filter((x) => x.kind === tab);
   const selectedMarket = selected
     ? markets.find((x) => x.symbol === selected)
     : undefined;
@@ -2438,6 +2441,7 @@ export function App() {
     { id: "all", label: "All" },
     { id: "crypto", label: "Crypto" },
     { id: "commodity", label: "Commodities" },
+    { id: "leaders", label: "Leaders" },
   ];
 
   return (
@@ -2502,33 +2506,11 @@ export function App() {
             learning={learning}
             shared={shared}
           />
-        ) : query.isPending ? (
-          <div className="py-16 text-center">
-            <p className="font-mono text-sm text-[var(--dim)]">
-              Connecting to the live feed…
-            </p>
-          </div>
-        ) : query.isError && markets.length === 0 ? (
-          <div className="py-16 text-center">
-            <p className="text-base font-semibold text-[var(--text)]">
-              Couldn't reach the market feed.
-            </p>
-            <p className="mt-1 text-sm text-[var(--dim)]">
-              Check your connection and try again.
-            </p>
-            <button
-              type="button"
-              onClick={() => void query.refetch()}
-              className="mt-4 rounded-lg bg-[var(--accent)] px-4 py-2 font-semibold text-[var(--on-accent)]"
-            >
-              Retry
-            </button>
-          </div>
         ) : (
           <>
             <MarketClock markets={markets} nowSec={nowSec} />
             <div
-              className="mb-3 flex gap-2"
+              className="mb-3 flex flex-wrap gap-2"
               role="tablist"
               aria-label="Market category"
             >
@@ -2540,9 +2522,9 @@ export function App() {
                     type="button"
                     role="tab"
                     aria-selected={active}
-                    aria-label={`Show ${t.label} markets`}
+                    aria-label={t.id === "leaders" ? "Show Leaders race" : `Show ${t.label} markets`}
                     onClick={() => setTab(t.id)}
-                    className="rounded-full px-4 py-2 text-sm font-semibold"
+                    className="rounded-full px-3.5 py-2 text-sm font-semibold sm:px-4"
                     style={
                       active
                         ? {
@@ -2563,6 +2545,32 @@ export function App() {
                 );
               })}
             </div>
+            {tab === "leaders" ? (
+              <LeadersView nowSec={nowSec} onSelect={handleSelect} />
+            ) : query.isPending ? (
+              <div className="py-16 text-center">
+                <p className="font-mono text-sm text-[var(--dim)]">
+                  Connecting to the live feed…
+                </p>
+              </div>
+            ) : query.isError && markets.length === 0 ? (
+              <div className="py-16 text-center">
+                <p className="text-base font-semibold text-[var(--text)]">
+                  Couldn't reach the market feed.
+                </p>
+                <p className="mt-1 text-sm text-[var(--dim)]">
+                  Check your connection and try again.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void query.refetch()}
+                  className="mt-4 rounded-lg bg-[var(--accent)] px-4 py-2 font-semibold text-[var(--on-accent)]"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : (
+              <>
             <div className="grid grid-cols-1 gap-3 min-[480px]:grid-cols-2 xl:grid-cols-3">
               {visible.map((m) => (
                 <MarketCard
@@ -2605,6 +2613,8 @@ export function App() {
                   Clear learning data
                 </button>
               </p>
+            )}
+              </>
             )}
           </>
         )}
