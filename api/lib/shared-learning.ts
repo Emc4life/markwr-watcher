@@ -66,7 +66,14 @@ import {
   type StrengthBucket,
   type WindowOutcome,
 } from "../../src/learning-core.js";
-import type { Market } from "./markets.js";
+import { WATCHLIST, type Market } from "./markets.js";
+import {
+  fetchBatchWindowCandles,
+  fetchMarketsClosingBetween,
+  fetchSeriesFee,
+  groupMarketsBySeries,
+  rememberTickers,
+} from "./kalshi-candles.js";
 import {
   fetchKalshiMinuteSignals,
   fetchKalshiTickerForWindow,
@@ -150,6 +157,9 @@ export interface EdgePending {
   edgeAfterFeesPts: number;
   conf: StrengthBucket;
   flipRisk: number;
+  // Per-series fee multiplier at firing time (paper P&L);
+  // absent on rows recorded before 2026-12-15 → default 1.
+  feeMultiplier?: number | null;
 }
 
 export function emptyState(): SharedLearningState {
@@ -595,7 +605,12 @@ async function evaluateEdgeWindow(
     });
     return false;
   }
-  const signals = await fetchKalshiMinuteSignals(m.symbol, ticker, w);
+  const signals = await fetchKalshiMinuteSignals(
+    m.symbol,
+    ticker,
+    w,
+    w + upTo * 60,
+  );
   if (!signals) {
     notes.push({
       symbol: m.symbol,
@@ -604,6 +619,13 @@ async function evaluateEdgeWindow(
     return false;
   }
   const windowCandle = m.candles.find((c) => c.t === w);
+  // Per-series fee multiplier (6h cache; null → default 1 in
+  // evaluateEdge, exactly the pre-2026-12-15 behavior).
+  const feeEntry = WATCHLIST.find((x) => x.symbol === m.symbol);
+  const feeMultiplier = feeEntry
+    ? ((await fetchSeriesFee(feeEntry.kalshiSeries))?.feeMultiplier ??
+      null)
+    : null;
   let changed = false;
   let firedBy7 = false;
   for (let minute = Math.max(2, checked + 1); minute <= upTo; minute++) {
@@ -629,6 +651,7 @@ async function evaluateEdgeWindow(
               modelProbUp: a.adjustedProbUp,
               yesBid: signal.yesBid,
               yesAsk: signal.yesAsk,
+              feeMultiplier,
             })
           : null;
       firedBy7 = edge7?.fires === true;
@@ -657,6 +680,7 @@ async function evaluateEdgeWindow(
       modelProbUp: a.adjustedProbUp,
       yesBid: signal.yesBid,
       yesAsk: signal.yesAsk,
+      feeMultiplier,
     });
     if (edge?.fires) {
       state.edgePending[key] = {
@@ -670,6 +694,7 @@ async function evaluateEdgeWindow(
         edgeAfterFeesPts: Math.round(edge.edgeAfterFeesPts * 100) / 100,
         conf: a.strengthLabel as StrengthBucket,
         flipRisk: a.flipRisk,
+        feeMultiplier,
       };
       notes.push({
         symbol: m.symbol,
@@ -732,7 +757,12 @@ export function finalizeEdgePending(
     const out: CallDir = closedCandle.c > closedCandle.o ? "up" : "down";
     const pnlPts =
       Math.round(
-        paperPnlPts({ dir: entry.dir, ask: entry.ask, out }) * 100,
+        paperPnlPts({
+          dir: entry.dir,
+          ask: entry.ask,
+          out,
+          feeMultiplier: entry.feeMultiplier ?? null,
+        }) * 100,
       ) / 100;
     const record: EdgeCallRecord = {
       s: entry.s,
@@ -865,6 +895,43 @@ export async function recordTick(
   let finalized = 0;
   let scoreboardFinalized = 0;
   let changed = false;
+
+  // Batch prefetch (2026-12-15): one market-list request for the
+  // previous + current windows' contracts and one batch
+  // candlesticks request for all of them, so the per-market
+  // reconstruction below usually needs no Kalshi requests of its
+  // own. Any failure just leaves the original per-market paths
+  // to run — semantics unchanged, only request count.
+  try {
+    const wallWindow = Math.floor(nowSec / 900) * 900;
+    const rows = await fetchMarketsClosingBetween(
+      wallWindow - 60,
+      wallWindow + 960,
+      { openOnly: false },
+    );
+    if (rows) {
+      rememberTickers(rows);
+      const bySeries = groupMarketsBySeries(rows);
+      const tickers: string[] = [];
+      for (const entry of WATCHLIST) {
+        for (const r of bySeries.get(entry.kalshiSeries) ?? []) {
+          if (typeof r.ticker === "string") tickers.push(r.ticker);
+        }
+      }
+      if (tickers.length > 0) {
+        await fetchBatchWindowCandles(
+          tickers,
+          wallWindow - 900,
+          Math.max(nowSec, wallWindow - 899),
+        );
+      }
+    }
+  } catch (err) {
+    console.warn(
+      "kalshi recorder batch prefetch failed — per-market paths will run",
+      err instanceof Error ? err.message : err,
+    );
+  }
 
   for (const m of markets) {
     try {

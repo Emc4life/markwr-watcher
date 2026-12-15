@@ -39,6 +39,7 @@ export interface KalshiContract {
   yesChange: number | null; // cents, live Yes − window-start Yes
   yesTrend: "up" | "down" | "flat" | null;
   yesHistory: { t: number; p: number }[];
+  feeMultiplier?: number | null; // per-series; null/absent → 1
 }
 
 export interface Market {
@@ -103,6 +104,7 @@ export interface DetailKalshi {
   openTime: number | null;
   closeTime: number | null;
   volume: number | null;
+  feeMultiplier?: number | null;
 }
 
 export interface ChancePoint {

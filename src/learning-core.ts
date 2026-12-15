@@ -60,6 +60,8 @@ export interface ConfirmedCall {
   marketProbUpAtCall: number | null;
   conf: StrengthBucket | null;
   flipRiskAtCall: number | null;
+  // Per-series fee multiplier at firing time; absent/null → 1.
+  feeMultiplier?: number | null;
 }
 
 export function flipBucket(flipRisk: number): FlipBucket {
@@ -551,11 +553,14 @@ export function receiptLine(
 // calls mean "our model disagrees enough to speak", NOT proven
 // edge — the paper P&L below shows the truth over time.
 //
-// Fee: Kalshi taker fee = 0.07 * P * (1-P) dollars per contract
-// (fee schedule effective July 7, 2026, multiplier M=1 default;
-// verified against kalshi.com/docs/kalshi-fee-schedule.pdf). In
-// probability points: feePts = 7 * p * (1-p), p = ask/100, max
-// 1.75 points at a 50¢ ask.
+// Fee: Kalshi taker fee = multiplier * 0.07 * P * (1-P) dollars
+// per contract (fee schedule effective July 7, 2026; verified
+// against kalshi.com/docs/kalshi-fee-schedule.pdf). The
+// multiplier is read per series from GET /series/{ticker}
+// (2026-12-15; cached server-side, carried on the contract
+// payload) instead of assuming the default 1. In probability
+// points: feePts = multiplier * 7 * p * (1-p), p = ask/100,
+// max 1.75 points at a 50¢ ask with multiplier 1.
 // Buffer = feePts(ask) + spreadCents + EDGE_SAFETY_PTS (2).
 // The ask already sits half a spread above the midpoint, so
 // adding the full spread is deliberately conservative.
@@ -582,9 +587,16 @@ export function isDelayedCommodity(kind: string): boolean {
 }
 export const EDGE_START_ELAPSED_SEC = 120;
 
-export function kalshiFeePts(priceCents: number): number {
+export function kalshiFeePts(
+  priceCents: number,
+  feeMultiplier = 1,
+): number {
   const p = Math.max(0, Math.min(100, priceCents)) / 100;
-  return 7 * p * (1 - p);
+  const mult =
+    Number.isFinite(feeMultiplier) && feeMultiplier >= 0
+      ? feeMultiplier
+      : 1;
+  return mult * 7 * p * (1 - p);
 }
 
 export interface EdgeEvaluation {
@@ -606,6 +618,7 @@ export function evaluateEdge(args: {
   modelProbUp: number;
   yesBid: number | null | undefined;
   yesAsk: number | null | undefined;
+  feeMultiplier?: number | null;
 }): EdgeEvaluation | null {
   const { modelProbUp, yesBid, yesAsk } = args;
   if (
@@ -627,7 +640,7 @@ export function evaluateEdge(args: {
   const dir: CallDir = upEdge >= downEdge ? "up" : "down";
   const ask = dir === "up" ? upAsk : downAsk;
   const rawEdge = dir === "up" ? upEdge : downEdge;
-  const feePts = kalshiFeePts(ask);
+  const feePts = kalshiFeePts(ask, args.feeMultiplier ?? 1);
   const bufferPts = feePts + spreadPts + EDGE_SAFETY_PTS;
   const edgeAfterFeesPts = rawEdge - bufferPts;
   return {
@@ -646,9 +659,10 @@ export function paperPnlPts(args: {
   dir: CallDir;
   ask: number;
   out: CallDir;
+  feeMultiplier?: number | null;
 }): number {
   const payout = args.dir === args.out ? 100 : 0;
-  return payout - args.ask - kalshiFeePts(args.ask);
+  return payout - args.ask - kalshiFeePts(args.ask, args.feeMultiplier ?? 1);
 }
 
 export function edgeSummary(rows: EdgeCallRecord[]): EdgeSummary {

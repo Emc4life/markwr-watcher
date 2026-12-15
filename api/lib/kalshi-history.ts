@@ -15,6 +15,7 @@ import type { KalshiSignal } from "../../src/analysis.js";
 import {
   fetchWindowCandles,
   KALSHI_BASE,
+  knownTickerForClose,
   signalFromCandles,
 } from "./kalshi-candles.js";
 import { WATCHLIST } from "./markets.js";
@@ -56,6 +57,10 @@ export async function fetchKalshiMinuteSignals(
   symbol: string,
   ticker: string | null,
   windowStart: number,
+  // Fetch only up to this mark (default: whole window). The
+  // recorder passes the current minute for the live window so
+  // the batch-prefetch cache can answer without a request.
+  endTs: number = windowStart + 900,
 ): Promise<Map<number, KalshiSignal | null> | null> {
   if (!ticker) return null;
   const entry = WATCHLIST.find((w) => w.symbol === symbol);
@@ -64,7 +69,7 @@ export async function fetchKalshiMinuteSignals(
     entry.kalshiSeries,
     ticker,
     windowStart,
-    windowStart + 900,
+    endTs,
   );
   if (!cs) return null;
   const out = new Map<number, KalshiSignal | null>();
@@ -100,6 +105,10 @@ export async function fetchKalshiTickerForWindow(
   const entry = WATCHLIST.find((w) => w.symbol === symbol);
   if (!entry) return { status: "error" };
   const close = windowStart + 900;
+  // Batch-prefetch cache (recordTick / live poll market lists):
+  // a known ticker needs no request of its own.
+  const known = knownTickerForClose(entry.kalshiSeries, close);
+  if (known) return { status: "found", ticker: known };
   const url =
     `${KALSHI_BASE}/markets?series_ticker=` +
     `${encodeURIComponent(entry.kalshiSeries)}` +

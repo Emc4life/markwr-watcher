@@ -12,7 +12,7 @@ Live 15-minute candlestick charts and up/down calls for crypto and commodity mar
 
 - **Edge-only calls (since Dec 13, 2026):** each card shows two numbers — what the market thinks and what we think. A call is made **only when our model probability beats the price you'd pay (the ask) by more than Kalshi's taker fee + the spread + a 2-point safety margin**. Most windows the card honestly says **"Market looks right — no edge"**. When the rule fires (checked from minute 2 to the close; first firing is the window's one recorded call), the card shows `EDGE: ▲ UP — our 74% vs ask 66¢, edge +6 after fees` and the call is logged as a **paper trade at the ask**, settled at the close minus fees, with cumulative/per-market paper P&L on the site. Edge means "our model disagrees enough to speak", **not proven edge** — a Dec 13, 2026 backtest found nothing we tested beats the Kalshi price after fees, so the buffer stays conservative and the paper scoreboard shows the truth over time.
 - The lean and the call start from the **Kalshi Yes price level** — the price is the market's probability (80¢ = Kalshi says 80% Up) — adjusted by a capped trend edge from the price chart (trend lines, push score, momentum, last 5 closed candles; composite score × 10, max ±10 points, adjusted probability clamped to 2–98%). Cards show both numbers: `Kalshi market says 80% Up · our chart read 74% Up`. The Yes price's movement this window (from the true window-start price, read server-side from the contract's 1-minute candlesticks) is shown as information only. With no live Kalshi price, the read falls back to the trend alone and says so. (Switched to the level model Dec 13, 2026; earlier calls followed Yes movement, so the track record mixes both during the transition.) Flip risk comes from the adjusted probability's distance from 50%, time remaining, recent Yes movement magnitude, and trend-exhaustion warning signs.
-- **Fee math:** Kalshi taker fee = 0.07·P·(1−P) dollars per contract (fee schedule effective July 7, 2026, multiplier 1; verified against kalshi.com/docs/kalshi-fee-schedule.pdf), i.e. `7·p·(1−p)` probability points, max 1.75 at a 50¢ ask. Buffer = fee + full spread + 2 safety points (the ask already sits half a spread above the midpoint, so this is deliberately conservative). DOWN side uses NoAsk = 100 − YesBid. No two-sided book = no ask to beat = no edge call. Thin or stale feeds never fire. The recorder reconstructs the same rule minute by minute (minutes 2–15) from Yahoo 1-minute bars + Kalshi candlestick bid/ask, so shared records match the site to about a minute.
+- **Fee math:** Kalshi taker fee = 0.07·P·(1−P) dollars per contract (fee schedule effective July 7, 2026, per-series multiplier read from `GET /series/{ticker}` since Dec 15, 2026, cached 6h, default 1 when unavailable; verified against kalshi.com/docs/kalshi-fee-schedule.pdf), i.e. `multiplier·7·p·(1−p)` probability points, max 1.75 at a 50¢ ask. Buffer = fee + full spread + 2 safety points (the ask already sits half a spread above the midpoint, so this is deliberately conservative). DOWN side uses NoAsk = 100 − YesBid. No two-sided book = no ask to beat = no edge call. Thin or stale feeds never fire. The recorder reconstructs the same rule minute by minute (minutes 2–15) from Yahoo 1-minute bars + Kalshi candlestick bid/ask, so shared records match the site to about a minute.
 - **Flip warning**: whenever flip risk is 40 or higher, the card and detail view say "this could still flip" in plain words — information only, it never creates or cancels a call. Past Cycles shows edge calls with their paper result, "no edge" windows, and older locked-era rows. Track-record eras: movement-based (before Dec 13, 2026) → level-based locked calls → edge-only calls; stats mix eras during the transition. In a downtrend, the detail view also scores whether a bounce back up is setting up.
 - The Yes price shown is the **bid/ask midpoint** when both sides of the book are real (a 0¢ bid is no bid); the last trade is only a fallback and is labeled as such in the detail view. The recorder reconstructs the same midpoint from candlestick bid/ask closes.
 - **Too thin to call:** a contract with a spread over 10¢ or fewer than 100 contracts traded this window gets no call — the card says so plainly and the lean shows grayed. Sat-out windows record the reason (`thin` vs flip risk).
@@ -60,6 +60,17 @@ Then open the printed localhost URL. The dev server proxies nothing — the brow
 vercel dev
 ```
 
+## Kalshi data path (since Dec 15, 2026)
+
+Server-side Kalshi reads use the recommended host
+`external-api.kalshi.com` and Kalshi's documented batch endpoints:
+one market-list request for every series closing this window
+(`mve_filter=exclude`), one batch candlesticks request for
+window-start Yes prices / recorder reconstruction, batch
+orderbooks in the detail view. A warm poll is 1 Kalshi request
+(was 17); every batch path falls back to the original per-market
+call on failure, so data semantics never change.
+
 ## Tests
 
 ```bash
@@ -70,6 +81,7 @@ npx tsx scripts/test-yes-start.ts   # window-start Yes price
 npx tsx scripts/test-scoreboard.ts  # Brier scoreboard math
 npx tsx scripts/test-phase23.ts     # midpoint pricing, thin markets, receipts
 npx tsx scripts/test-golden.ts      # saved real windows with known answers
+npx tsx scripts/test-batch.ts       # batch endpoint parsing, fee multiplier
 ```
 
 GitHub Actions runs these plus the production build on every push.

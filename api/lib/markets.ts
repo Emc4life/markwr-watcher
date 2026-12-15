@@ -35,7 +35,18 @@
 // live); the user-facing name stays "HYPE". `kalshiSeries` is the
 // Kalshi 15-minute series ticker for the same underlying (every one
 // verified live against Kalshi's public API).
-import { fetchKalshiYesStart, yesPriceFromBook } from "./kalshi-candles.js";
+import {
+  fetchBatchWindowCandles,
+  fetchKalshiYesStart,
+  fetchMarketsClosingBetween,
+  fetchSeriesFee,
+  groupMarketsBySeries,
+  KALSHI_BASE,
+  rememberTickers,
+  yesPriceFromBook,
+  yesStartFromCandles,
+  type KalshiMarketRow,
+} from "./kalshi-candles.js";
 
 export const WATCHLIST = [
   { symbol: "BTC-USD", name: "Bitcoin", kind: "crypto", code: "BTC", accent: "#f7931a", kalshiSeries: "KXBTC15M" },
@@ -92,6 +103,10 @@ export interface KalshiContract {
   yesChange: number | null; // cents, live Yes − window-start Yes
   yesTrend: "up" | "down" | "flat" | null;
   yesHistory: { t: number; p: number }[];
+  // Per-series Kalshi fee multiplier (GET /series/{ticker},
+  // cached 6h server-side). Null when unavailable — edge math
+  // then uses the documented default 1.
+  feeMultiplier: number | null;
 }
 
 export interface Market {
@@ -294,43 +309,35 @@ const yesStartCache = new Map<
   { value: number; closeTime: number | null }
 >();
 
-async function resolveYesStart(
-  entry: WatchlistEntry,
-  ticker: string,
-  openTime: number | null,
-  closeTime: number | null,
-  nowSec: number,
-): Promise<number | null> {
-  const hit = yesStartCache.get(ticker);
-  if (hit) return hit.value;
-  if (openTime == null || nowSec <= openTime) return null;
-  const endTs = Math.min(nowSec, closeTime ?? nowSec);
-  const value = await fetchKalshiYesStart(
-    entry.kalshiSeries,
-    ticker,
-    openTime,
-    endTs,
-  );
-  if (value != null) {
-    // Prune contracts whose windows have ended so the map stays
-    // small on a long-lived warm instance.
-    if (yesStartCache.size >= 64) {
-      for (const [t, row] of yesStartCache) {
-        if (row.closeTime != null && row.closeTime <= nowSec) {
-          yesStartCache.delete(t);
-        }
-      }
-    }
-    yesStartCache.set(ticker, { value, closeTime });
-  }
-  return value;
+function cachedYesStart(ticker: string): number | null {
+  return yesStartCache.get(ticker)?.value ?? null;
 }
 
-async function fetchKalshi(
+function rememberYesStart(
+  ticker: string,
+  value: number,
+  closeTime: number | null,
+  nowSec: number,
+): void {
+  // Prune contracts whose windows have ended so the map stays
+  // small on a long-lived warm instance.
+  if (yesStartCache.size >= 64) {
+    for (const [t, row] of yesStartCache) {
+      if (row.closeTime != null && row.closeTime <= nowSec) {
+        yesStartCache.delete(t);
+      }
+    }
+  }
+  yesStartCache.set(ticker, { value, closeTime });
+}
+
+/** Per-series contract list — the original path, now the fallback
+ *  when the batch list fails or a series is missing from it. */
+async function fetchKalshiRows(
   entry: WatchlistEntry,
-): Promise<KalshiContract | null> {
+): Promise<KalshiMarketRow[]> {
   const url =
-    `https://api.elections.kalshi.com/trade-api/v2/markets` +
+    `${KALSHI_BASE}/markets` +
     `?series_ticker=${encodeURIComponent(entry.kalshiSeries)}&status=open&limit=10`;
   const res = await fetch(url, {
     headers: { Accept: "application/json" },
@@ -338,8 +345,21 @@ async function fetchKalshi(
   });
   if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
   const json = (await res.json()) as KalshiMarkets;
-  const rows = json.markets ?? [];
-  const nowSec = Math.floor(Date.now() / 1000);
+  return (json.markets ?? []).filter(
+    (r) => typeof r.ticker === "string",
+  );
+}
+
+/**
+ * Build the contract from candidate rows (batch list or
+ * per-series fallback — identical parsing either way). yesStart
+ * and feeMultiplier are filled in by the batch phase in
+ * getMarkets; here they start from cache / null.
+ */
+function contractFromRows(
+  rows: KalshiMarketRow[],
+  nowSec: number,
+): KalshiContract | null {
   // Prefer the contract whose own window contains now; otherwise take
   // the soonest-closing active one (Kalshi lists exactly one open
   // contract per 15-minute series in practice).
@@ -349,7 +369,8 @@ async function fetchKalshi(
       open: kTime(r.open_time),
       close: kTime(r.close_time),
     }))
-    .filter((x) => typeof x.raw.ticker === "string");
+    .filter((x) => typeof x.raw.ticker === "string")
+    .sort((a, b) => (a.close ?? Infinity) - (b.close ?? Infinity));
   const inWindow = parsed.find(
     (x) =>
       x.open != null && x.close != null && nowSec >= x.open && nowSec < x.close,
@@ -371,23 +392,9 @@ async function fetchKalshi(
   );
   const yesPrice = yesDollars != null ? yesDollars * 100 : null;
   const ticker = r.ticker as string;
-  const yesStart = await resolveYesStart(
-    entry,
-    ticker,
-    chosen.open,
-    chosen.close,
-    nowSec,
-  );
+  const yesStart = cachedYesStart(ticker);
   const yesChange =
     yesPrice != null && yesStart != null ? yesPrice - yesStart : null;
-  const yesTrend: KalshiContract["yesTrend"] =
-    yesChange == null
-      ? null
-      : yesChange >= 1
-        ? "up"
-        : yesChange <= -1
-          ? "down"
-          : "flat";
   return {
     ticker,
     targetPrice: kNum(r.floor_strike),
@@ -405,8 +412,37 @@ async function fetchKalshi(
     stale: false,
     yesStart,
     yesChange,
-    yesTrend,
+    yesTrend:
+      yesChange == null
+        ? null
+        : yesChange >= 1
+          ? "up"
+          : yesChange <= -1
+            ? "down"
+            : "flat",
     yesHistory: [],
+    feeMultiplier: null,
+  };
+}
+
+function applyYesStart(
+  contract: KalshiContract,
+  yesStart: number,
+): KalshiContract {
+  const yesChange =
+    contract.yesPrice != null ? contract.yesPrice - yesStart : null;
+  return {
+    ...contract,
+    yesStart,
+    yesChange,
+    yesTrend:
+      yesChange == null
+        ? null
+        : yesChange >= 1
+          ? "up"
+          : yesChange <= -1
+            ? "down"
+            : "flat",
   };
 }
 
@@ -460,6 +496,40 @@ export interface MarketsResult {
  */
 export async function getMarkets(): Promise<MarketsResult> {
   const now = Date.now();
+  const nowSec = Math.floor(now / 1000);
+  const wallClose = Math.floor(nowSec / 900) * 900 + 900;
+
+  // Kalshi batch phase (2026-12-15): ONE market-list request for
+  // every series closing this window replaces 17 per-series
+  // calls; yesStart misses below collapse into one batch
+  // candlesticks request. Any batch failure or missing series
+  // falls back to the original per-series call, so semantics
+  // (in-window contract preferred, midpoint pricing, floor
+  // strike, close time) are unchanged — only request count.
+  const kalshiStale = WATCHLIST.filter((entry) => {
+    const krow = kalshiCache.get(entry.symbol);
+    return !(krow && now - krow.fetchedAt < KALSHI_TTL_MS);
+  });
+  let batchBySeries: Map<string, KalshiMarketRow[]> | null = null;
+  if (kalshiStale.length > 0) {
+    const rows = await fetchMarketsClosingBetween(
+      wallClose - 60,
+      wallClose + 60,
+      { openOnly: true },
+    );
+    if (rows) {
+      rememberTickers(rows);
+      batchBySeries = groupMarketsBySeries(rows);
+    }
+  }
+  // Per-series fee multipliers (6h cache; only misses fetch).
+  const feeBySeries = new Map<string, number | null>();
+  await Promise.all(
+    kalshiStale.map(async (entry) => {
+      const fee = await fetchSeriesFee(entry.kalshiSeries);
+      feeBySeries.set(entry.kalshiSeries, fee?.feeMultiplier ?? null);
+    }),
+  );
 
   // Fetch every stale symbol in parallel — with 17 markets a serial
   // loop would take too long and the snapshots would skew in time.
@@ -523,7 +593,16 @@ export async function getMarkets(): Promise<MarketsResult> {
           krow != null && kalshiKnown && now - krow.fetchedAt < KALSHI_TTL_MS;
         if (!kalshiFresh) {
           try {
-            const raw = await fetchKalshi(entry);
+            const batchRows = batchBySeries?.get(entry.kalshiSeries);
+            const rows =
+              batchRows && batchRows.length > 0
+                ? batchRows
+                : await fetchKalshiRows(entry);
+            const raw = contractFromRows(rows, nowSec);
+            if (raw) {
+              raw.feeMultiplier =
+                feeBySeries.get(entry.kalshiSeries) ?? null;
+            }
             fetchedKalshi = { value: raw };
             kalshi = raw;
             kalshiKnown = true;
@@ -598,6 +677,76 @@ export async function getMarkets(): Promise<MarketsResult> {
       },
     ),
   );
+
+  // Batch yesStart phase: contracts whose window-start Yes price
+  // isn't cached yet share ONE batch candlesticks request per
+  // window-open group (normally one group). Still-missing entries
+  // fall back to the original per-market candlestick call.
+  const yesStartMisses = results.filter(
+    (r) =>
+      r.fetchedKalshi?.value != null &&
+      r.fetchedKalshi.value.yesStart == null &&
+      r.fetchedKalshi.value.openTime != null &&
+      nowSec > r.fetchedKalshi.value.openTime,
+  );
+  if (yesStartMisses.length > 0) {
+    const byOpen = new Map<number, typeof yesStartMisses>();
+    for (const r of yesStartMisses) {
+      const open = r.fetchedKalshi!.value!.openTime!;
+      const list = byOpen.get(open) ?? [];
+      list.push(r);
+      byOpen.set(open, list);
+    }
+    await Promise.all(
+      [...byOpen.entries()].map(async ([open, group]) => {
+        const endTs = Math.min(
+          nowSec,
+          ...group.map(
+            (r) => r.fetchedKalshi!.value!.closeTime ?? nowSec,
+          ),
+        );
+        const batch = await fetchBatchWindowCandles(
+          group.map((r) => r.fetchedKalshi!.value!.ticker),
+          open,
+          Math.max(endTs, open + 1),
+          4000,
+        );
+        await Promise.all(
+          group.map(async (r) => {
+            const contract = r.fetchedKalshi!.value!;
+            const cs = batch?.get(contract.ticker);
+            let value = cs ? yesStartFromCandles(cs) : null;
+            if (value == null) {
+              const entry = WATCHLIST.find(
+                (w) => w.symbol === r.market.symbol,
+              );
+              if (entry) {
+                value = await fetchKalshiYesStart(
+                  entry.kalshiSeries,
+                  contract.ticker,
+                  open,
+                  Math.min(nowSec, contract.closeTime ?? nowSec),
+                );
+              }
+            }
+            if (value != null) {
+              rememberYesStart(
+                contract.ticker,
+                value,
+                contract.closeTime,
+                nowSec,
+              );
+              const patched = applyYesStart(contract, value);
+              r.fetchedKalshi = { value: patched };
+              if (r.market.kalshi?.ticker === contract.ticker) {
+                r.market = { ...r.market, kalshi: patched };
+              }
+            }
+          }),
+        );
+      }),
+    );
+  }
 
   // Cache writes stay sequential so the tables never see concurrent
   // writers.

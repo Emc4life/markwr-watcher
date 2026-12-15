@@ -822,6 +822,7 @@ const MarketCard = memo(function MarketCard({
           modelProbUp: a.adjustedProbUp,
           yesBid: sig.yesBid,
           yesAsk: sig.yesAsk,
+          feeMultiplier: m.kalshi?.feeMultiplier ?? null,
         })
       : null;
 
@@ -1057,6 +1058,7 @@ function MarketDetail({
           modelProbUp: a.adjustedProbUp,
           yesBid: sigDetail.yesBid,
           yesAsk: sigDetail.yesAsk,
+          feeMultiplier: m.kalshi?.feeMultiplier ?? null,
         })
       : null;
   const target = lastCandle?.o ?? null;

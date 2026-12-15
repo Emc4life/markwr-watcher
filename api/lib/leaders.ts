@@ -21,9 +21,8 @@
 // 15-minute candles behind past winners are cached 60s since they
 // only change on quarter-hour boundaries.
 
-import { yesPriceFromBook } from "./kalshi-candles.js";
+import { KALSHI_BASE, yesPriceFromBook } from "./kalshi-candles.js";
 
-const KALSHI_BASE = "https://api.elections.kalshi.com/trade-api/v2";
 const LEADER_SERIES = "KXCRYPTOLEAD15M";
 const CACHE_TTL_MS = 9_000;
 const QUARTER_TTL_MS = 60_000;

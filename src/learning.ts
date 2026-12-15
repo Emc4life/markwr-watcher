@@ -292,6 +292,7 @@ export function useCallLearning(markets: MarketData[]): {
                       dir: prev.call.edgeDir as CallDir,
                       ask: prev.call.edgeAsk,
                       out,
+                      feeMultiplier: prev.call.feeMultiplier ?? null,
                     })
                   : undefined,
             };
@@ -325,6 +326,7 @@ export function useCallLearning(markets: MarketData[]): {
         modelProbUp: a.adjustedProbUp,
         yesBid: sig.yesBid,
         yesAsk: sig.yesAsk,
+        feeMultiplier: m.kalshi?.feeMultiplier ?? null,
       });
       if (!edge || !edge.fires) continue;
       entry.conf = a.strengthLabel as StrengthBucket;
@@ -339,6 +341,7 @@ export function useCallLearning(markets: MarketData[]): {
         marketProbUpAtCall: a.marketProbUp,
         conf: entry.conf,
         flipRiskAtCall: a.flipRisk,
+        feeMultiplier: m.kalshi?.feeMultiplier ?? null,
       };
       publish(m.symbol, entry);
     }

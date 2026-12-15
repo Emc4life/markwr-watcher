@@ -21,13 +21,20 @@ import {
   type WatchlistEntry,
 } from "./markets.js";
 import { fetchKalshiTickerForWindow } from "./kalshi-history.js";
-import { minuteYes, yesPriceFromBook } from "./kalshi-candles.js";
+import {
+  fetchBatchOrderbooks,
+  fetchBatchWindowCandles,
+  fetchSeriesFee,
+  KALSHI_BASE,
+  minuteYes,
+  yesPriceFromBook,
+  type RawOrderbook,
+} from "./kalshi-candles.js";
 import {
   loadState,
   reconstructFlipMinute,
 } from "./shared-learning.js";
 
-const KALSHI_BASE = "https://api.elections.kalshi.com/trade-api/v2";
 const CACHE_TTL_MS = 9_000;
 // 6 hours of 1-minute bars: enough history for the indicators to be
 // meaningful on the 1m/5m charts without a huge payload.
@@ -52,6 +59,7 @@ export interface DetailKalshi {
   openTime: number | null;
   closeTime: number | null;
   volume: number | null; // contracts this window
+  feeMultiplier: number | null; // per-series, cached; null → default 1
 }
 
 export interface ChancePoint {
@@ -217,6 +225,9 @@ async function fetchContract(
     openTime: kTime(r.open_time),
     closeTime: kTime(r.close_time),
     volume: kNum(r.volume_fp),
+    feeMultiplier:
+      (await fetchSeriesFee(entry.kalshiSeries))?.feeMultiplier ??
+      null,
   };
 }
 
@@ -228,25 +239,37 @@ interface KalshiCandle {
   yes_ask?: { close_dollars?: string };
 }
 
-/** Per-minute Yes price + total traded volume for the current window. */
+/** Per-minute Yes price + total traded volume for the current window.
+ *  Batch candlesticks endpoint first (same data, shared parser);
+ *  the single-market endpoint is the fallback. */
 async function fetchChance(
   entry: WatchlistEntry,
   ticker: string,
   windowStart: number,
   nowSec: number,
 ): Promise<ChancePoint[]> {
-  const url =
-    `${KALSHI_BASE}/series/${encodeURIComponent(entry.kalshiSeries)}` +
-    `/markets/${encodeURIComponent(ticker)}/candlesticks` +
-    `?start_ts=${windowStart}&end_ts=${nowSec}&period_interval=1`;
-  const res = await fetch(url, {
-    headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(6000),
-  });
-  if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
-  const json = (await res.json()) as { candlesticks?: KalshiCandle[] };
+  const batch = await fetchBatchWindowCandles(
+    [ticker],
+    windowStart,
+    nowSec,
+    6000,
+  );
+  let candles = batch?.get(ticker);
+  if (!candles) {
+    const url =
+      `${KALSHI_BASE}/series/${encodeURIComponent(entry.kalshiSeries)}` +
+      `/markets/${encodeURIComponent(ticker)}/candlesticks` +
+      `?start_ts=${windowStart}&end_ts=${nowSec}&period_interval=1`;
+    const res = await fetch(url, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
+    const json = (await res.json()) as { candlesticks?: KalshiCandle[] };
+    candles = json.candlesticks ?? [];
+  }
   const points: ChancePoint[] = [];
-  for (const c of json.candlesticks ?? []) {
+  for (const c of candles) {
     const t = c.end_period_ts;
     if (typeof t !== "number" || t <= windowStart || t > nowSec + 60) {
       continue;
@@ -272,26 +295,26 @@ async function fetchChance(
  * each way, quantities in contracts.
  */
 async function fetchBook(ticker: string): Promise<DetailBook> {
-  const url = `${KALSHI_BASE}/markets/${encodeURIComponent(ticker)}/orderbook`;
-  const res = await fetch(url, {
-    headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(6000),
-  });
-  if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
-  const json = (await res.json()) as {
-    orderbook_fp?: {
-      yes_dollars?: Array<[string, string]>;
-      no_dollars?: Array<[string, string]>;
-    };
-  };
+  const batch = await fetchBatchOrderbooks([ticker]);
+  let book: RawOrderbook | undefined = batch?.get(ticker);
+  if (!book) {
+    const url = `${KALSHI_BASE}/markets/${encodeURIComponent(ticker)}/orderbook`;
+    const res = await fetch(url, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
+    const json = (await res.json()) as { orderbook_fp?: RawOrderbook };
+    book = json.orderbook_fp;
+  }
   const parse = (rows?: Array<[string, string]>): BookLevel[] =>
     (rows ?? [])
       .map(([p, q]) => ({ price: (kNum(p) ?? 0) * 100, qty: kNum(q) ?? 0 }))
       .filter((l) => l.price > 0 && l.price < 100 && l.qty > 0);
-  const yesBids = parse(json.orderbook_fp?.yes_dollars).sort(
+  const yesBids = parse(book?.yes_dollars).sort(
     (a, b) => b.price - a.price,
   );
-  const noBids = parse(json.orderbook_fp?.no_dollars).sort(
+  const noBids = parse(book?.no_dollars).sort(
     (a, b) => b.price - a.price,
   );
   const mirror = (levels: BookLevel[]): BookLevel[] =>
