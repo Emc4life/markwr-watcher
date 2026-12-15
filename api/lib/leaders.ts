@@ -17,14 +17,14 @@
 // differences from Kalshi's official returns are possible; the UI
 // says so in plain words.
 //
-// Cached ~9s (just under the client's 10-second poll); the
+// Cached ~2.5s (just under the client's 3-second poll); the
 // 15-minute candles behind past winners are cached 60s since they
 // only change on quarter-hour boundaries.
 
-import { KALSHI_BASE, yesPriceFromBook } from "./kalshi-candles.js";
+import { KALSHI_BASE, kalshiFetch, yesPriceFromBook } from "./kalshi-candles.js";
 
 const LEADER_SERIES = "KXCRYPTOLEAD15M";
-const CACHE_TTL_MS = 9_000;
+const CACHE_TTL_MS = 2_500;
 const QUARTER_TTL_MS = 60_000;
 const HISTORY_SEC = 6 * 3600;
 
@@ -311,10 +311,7 @@ async function fetchKalshiLeader(
   const url =
     `${KALSHI_BASE}/markets?series_ticker=${LEADER_SERIES}` +
     `&status=open&limit=50`;
-  const res = await fetch(url, {
-    headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(6000),
-  });
+  const res = await kalshiFetch(url, 6000);
   if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
   const json = (await res.json()) as {
     markets?: Array<Record<string, unknown>>;

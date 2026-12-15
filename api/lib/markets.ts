@@ -27,7 +27,7 @@
 // On an upstream failure this serves the last cached data and marks it
 // stale; it never invents prices. Caches are in-memory with the same
 // TTLs as the reference: candles ~15s, quotes and Kalshi ~9s (just
-// under the client's 10-second poll, so every poll returns fresh data).
+// under the client's 3-second poll, so every poll returns fresh data).
 
 // The 17 markets: 9 crypto, then 8 commodities. `code` is the short
 // tile label and `accent` the tile / price-line color. HYPE trades on
@@ -42,6 +42,7 @@ import {
   fetchSeriesFee,
   groupMarketsBySeries,
   KALSHI_BASE,
+  kalshiFetch,
   rememberTickers,
   yesPriceFromBook,
   yesStartFromCandles,
@@ -71,11 +72,12 @@ export const WATCHLIST = [
 export type WatchlistEntry = (typeof WATCHLIST)[number];
 
 const CANDLE_TTL_MS = 15_000;
-// The client polls every 10 seconds; the quote and Kalshi caches live
-// just under that, so every poll fetches fresh data instead of serving
-// a cache written by the previous poll.
+// The client polls every 3 seconds (2026-12-15, authenticated
+// Kalshi reads). The Kalshi cache lives just under that so Kalshi
+// numbers refresh each poll; the Yahoo quote cache stays at 9s —
+// Yahoo is unchanged and its per-symbol fan-out should not triple.
 const QUOTE_TTL_MS = 9_000;
-const KALSHI_TTL_MS = 9_000;
+const KALSHI_TTL_MS = 2_000;
 const MAX_CANDLES = 120;
 
 export interface Candle {
@@ -339,10 +341,7 @@ async function fetchKalshiRows(
   const url =
     `${KALSHI_BASE}/markets` +
     `?series_ticker=${encodeURIComponent(entry.kalshiSeries)}&status=open&limit=10`;
-  const res = await fetch(url, {
-    headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(6000),
-  });
+  const res = await kalshiFetch(url, 6000);
   if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
   const json = (await res.json()) as KalshiMarkets;
   return (json.markets ?? []).filter(
@@ -492,7 +491,7 @@ export interface MarketsResult {
  * separate quote fetch, the candles from the 15-minute chart, and the
  * Kalshi contract from Kalshi's public API; quotes and Kalshi
  * contracts are cached server-side for ~9 seconds, just under the
- * client's 10-second poll, so every poll returns fresh data.
+ * client's 3-second poll, so every poll returns fresh data.
  */
 export async function getMarkets(): Promise<MarketsResult> {
   const now = Date.now();

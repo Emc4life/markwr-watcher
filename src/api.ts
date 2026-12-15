@@ -68,6 +68,9 @@ export type MarketData = Market;
 export interface MarketsResponse {
   markets: Market[];
   serverTime: number; // epoch ms
+  /** True when server-side Kalshi reads are authenticated with
+   *  Elisabeth's read-scoped API key (status only, no key material). */
+  kalshiAuth?: boolean;
 }
 
 export async function fetchMarkets(): Promise<MarketsResponse> {

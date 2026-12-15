@@ -23,10 +23,168 @@
 // of requests. Per-series fee_multiplier is read from
 // GET /series/{ticker} (cached 6h) instead of assuming 1.
 
+import { createPrivateKey, sign as cryptoSign, type KeyObject } from "node:crypto";
 import type { KalshiSignal } from "../../src/analysis.js";
 
 export const KALSHI_BASE =
   "https://external-api.kalshi.com/trade-api/v2";
+
+// --- Authenticated Kalshi requests (2026-12-15) --------------------------
+//
+// Elisabeth created a Kalshi API key and stored it as Vercel env vars
+// (KALSHI_API_KEY_ID + KALSHI_PRIVATE_KEY, Ed25519 PEM). Server-side
+// only: the key never leaves this module, is never logged, and is
+// never sent to the browser. Signing follows Kalshi's documented
+// scheme: signature = base64(Ed25519(timestampMs + METHOD + path)),
+// path WITHOUT query string, headers KALSHI-ACCESS-KEY /
+// KALSHI-ACCESS-TIMESTAMP / KALSHI-ACCESS-SIGNATURE.
+//
+// Authenticated reads get the account's rate-limit tier instead of
+// the shared unauthenticated per-IP budget, which is what allows the
+// faster (~3s) poll. Every request degrades gracefully: env vars
+// absent, key unparseable, or Kalshi rejecting the signature
+// (401/403) all fall back to the exact public path used before, so
+// data semantics never change — only the rate-limit bucket. After an
+// auth rejection we stop signing for a cooldown (status logged once,
+// no key material) so a bad key can't turn every poll into a double
+// request; signing resumes automatically after the cooldown, which
+// also picks up a fixed env var on the next warm instance.
+
+export type KalshiAuthState = "ok" | "failed" | "unconfigured";
+
+let authKeyId: string | null = null;
+let authPrivateKey: KeyObject | null = null;
+let authConfigChecked = false;
+let authState: KalshiAuthState = "unconfigured";
+let authCooldownUntil = 0;
+const AUTH_COOLDOWN_MS = 5 * 60_000;
+
+/** Normalize a PEM pasted into an env var: literal "\n" escapes and
+ *  surrounding quotes/whitespace are common paste artifacts. */
+export function normalizePrivateKeyPem(raw: string): string {
+  let s = raw.trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'"))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s.replace(/\\n/g, "\n").trim();
+}
+
+function loadAuthConfig(): void {
+  if (authConfigChecked) return;
+  authConfigChecked = true;
+  const keyId = process.env.KALSHI_API_KEY_ID?.trim();
+  const pemRaw = process.env.KALSHI_PRIVATE_KEY;
+  if (!keyId || !pemRaw?.trim()) {
+    authState = "unconfigured";
+    return;
+  }
+  try {
+    authPrivateKey = createPrivateKey(normalizePrivateKeyPem(pemRaw));
+    authKeyId = keyId;
+    // Configured but not yet proven; first signed response decides.
+    authState = "ok";
+  } catch {
+    authKeyId = null;
+    authPrivateKey = null;
+    authState = "failed";
+    console.warn(
+      "kalshi auth: KALSHI_PRIVATE_KEY is not a parseable PEM key — using public path",
+    );
+  }
+}
+
+/** Harmless status for API responses: true only when a signed
+ *  request has been accepted (or configured and not yet rejected).
+ *  Never carries key material. */
+export function kalshiAuthActive(): boolean {
+  loadAuthConfig();
+  return authState === "ok" && authKeyId != null;
+}
+
+export function kalshiAuthState(): KalshiAuthState {
+  loadAuthConfig();
+  return authState;
+}
+
+/** Pure signing helper (unit-tested): headers for one request, or
+ *  null when the key can't sign. Path excludes the query string,
+ *  per Kalshi's scheme. */
+export function signKalshiHeaders(
+  keyId: string,
+  privateKey: KeyObject,
+  method: string,
+  url: string,
+  timestampMs: number,
+): Record<string, string> | null {
+  try {
+    const path = new URL(url).pathname;
+    const message = `${timestampMs}${method.toUpperCase()}${path}`;
+    const signature = cryptoSign(
+      null,
+      Buffer.from(message, "utf8"),
+      privateKey,
+    ).toString("base64");
+    return {
+      "KALSHI-ACCESS-KEY": keyId,
+      "KALSHI-ACCESS-TIMESTAMP": String(timestampMs),
+      "KALSHI-ACCESS-SIGNATURE": signature,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * GET a Kalshi URL, signed when a key is configured, with one
+ * unsigned retry if Kalshi rejects the signature. Same Response
+ * contract as fetch; callers keep their existing !res.ok handling.
+ */
+export async function kalshiFetch(
+  url: string,
+  timeoutMs = 8000,
+): Promise<Response> {
+  loadAuthConfig();
+  const baseHeaders = { Accept: "application/json" };
+  const canSign =
+    authKeyId != null &&
+    authPrivateKey != null &&
+    Date.now() >= authCooldownUntil;
+  if (canSign) {
+    const signed = signKalshiHeaders(
+      authKeyId as string,
+      authPrivateKey as KeyObject,
+      "GET",
+      url,
+      Date.now(),
+    );
+    if (signed) {
+      const res = await fetch(url, {
+        headers: { ...baseHeaders, ...signed },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.status === 401 || res.status === 403) {
+        // Signature/scope problem: fall back to public for this
+        // request and stop signing for a cooldown. Status only —
+        // never log headers or key material.
+        authState = "failed";
+        authCooldownUntil = Date.now() + AUTH_COOLDOWN_MS;
+        console.warn(
+          `kalshi auth rejected HTTP ${res.status} — falling back to public path for ${AUTH_COOLDOWN_MS / 60000} min`,
+        );
+      } else {
+        authState = "ok";
+        return res;
+      }
+    }
+  }
+  return fetch(url, {
+    headers: baseHeaders,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
 
 export function kNum(x: unknown): number | null {
   if (typeof x === "number") return Number.isFinite(x) ? x : null;
@@ -191,10 +349,7 @@ export async function fetchWindowCandles(
     `/markets/${encodeURIComponent(ticker)}/candlesticks` +
     `?start_ts=${windowStart}&end_ts=${endTs}&period_interval=1`;
   try {
-    const res = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const res = await kalshiFetch(url, timeoutMs);
     if (!res.ok) return null;
     const json = (await res.json()) as { candlesticks?: KalshiCandle[] };
     const cs = filterSortCandles(json.candlesticks, windowStart, endTs);
@@ -250,10 +405,7 @@ export async function fetchBatchWindowCandles(
     `?market_tickers=${unique.map(encodeURIComponent).join(",")}` +
     `&start_ts=${windowStart}&end_ts=${endTs}&period_interval=1`;
   try {
-    const res = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const res = await kalshiFetch(url, timeoutMs);
     if (!res.ok) {
       console.warn(
         `kalshi batch candlesticks HTTP ${res.status} (${unique.length} tickers) — falling back to per-market calls`,
@@ -413,10 +565,7 @@ export async function fetchMarketsClosingBetween(
     (opts.openOnly ? `&status=open` : ``) +
     `&min_close_ts=${minCloseTs}&max_close_ts=${maxCloseTs}&limit=1000`;
   try {
-    const res = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 8000),
-    });
+    const res = await kalshiFetch(url, opts.timeoutMs ?? 8000);
     if (!res.ok) {
       console.warn(
         `kalshi batch market list HTTP ${res.status} — falling back to per-series calls`,
@@ -516,10 +665,7 @@ export async function fetchBatchOrderbooks(
     .map((t) => `tickers=${encodeURIComponent(t)}`)
     .join("&");
   try {
-    const res = await fetch(`${KALSHI_BASE}/markets/orderbooks?${qs}`, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const res = await kalshiFetch(`${KALSHI_BASE}/markets/orderbooks?${qs}`, timeoutMs);
     if (!res.ok) {
       console.warn(
         `kalshi batch orderbooks HTTP ${res.status} — falling back to single orderbook`,
@@ -560,12 +706,9 @@ export async function fetchSeriesFee(
   const hit = feeCache.get(series);
   if (hit && Date.now() - hit.fetchedAt < FEE_TTL_MS) return hit.fee;
   try {
-    const res = await fetch(
+    const res = await kalshiFetch(
       `${KALSHI_BASE}/series/${encodeURIComponent(series)}`,
-      {
-        headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(timeoutMs),
-      },
+      timeoutMs,
     );
     if (!res.ok) return hit?.fee ?? null;
     const json = (await res.json()) as {

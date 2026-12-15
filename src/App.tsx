@@ -771,7 +771,7 @@ function CardFooter({ m }: { m: MarketData }) {
  * a simple price line, the two percentage pills, and the one call.
  * Memoized on the market row: React Query keeps the row's identity
  * when a refresh changes nothing in it, so only cards whose numbers
- * actually moved re-render on each 10-second refresh.
+ * actually moved re-render on each 3-second refresh.
  */
 const MarketCard = memo(function MarketCard({
   m,
@@ -1032,7 +1032,7 @@ function MarketDetail({
         secondsRemaining: 900 - (nowSec % 900),
       }),
     // nowSec ticks every second; re-analyze on data refresh only —
-    // flip risk moves slowly enough between 10s polls.
+    // flip risk moves slowly enough between 3s polls.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [candles, m],
   );
@@ -1075,11 +1075,11 @@ function MarketDetail({
   }, []);
 
   // Detail data (1-minute bars, Kalshi chance/volume, order book),
-  // polled at the same calm 10-second cadence as the list.
+  // polled at the same 3-second cadence as the list.
   const detailQuery = useQuery({
     queryKey: ["detail", m.symbol],
     queryFn: () => fetchDetail(m.symbol),
-    refetchInterval: 10000,
+    refetchInterval: 3000,
     refetchIntervalInBackground: false,
   });
   const detail: DetailData | null = detailQuery.data ?? null;
@@ -2268,7 +2268,7 @@ function MarketDetail({
       <p className="mt-4 font-mono text-xs text-[var(--dim)]">
         Prices come from Yahoo Finance. Kalshi prices, odds, volume
         and the order book come from Kalshi. Everything refreshes
-        every 10 seconds. Two numbers: what the market thinks and
+        every 3 seconds. Two numbers: what the market thinks and
         what we think. A call happens only when our number beats
         the ask by more than fees + spread + safety (from minute
         2); otherwise the market looks right and there is no call.
@@ -2344,7 +2344,7 @@ export function App() {
     // enough that every refresh carries fresh prices. The countdown
     // clock keeps its own one-second tick — it is one small number
     // and does not disturb reading.
-    refetchInterval: 10000,
+    refetchInterval: 3000,
     refetchIntervalInBackground: false,
   });
   const handleSelect = useCallback((symbol: string) => {
@@ -2417,7 +2417,7 @@ export function App() {
           <div className="flex min-w-0 items-center gap-2 font-mono text-xs text-[var(--dim)]">
             <span className="live-dot inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--up)]" />
             <span className="truncate">
-              LIVE · 15-minute candles · refreshing every 10 seconds
+              LIVE · 15-minute candles · refreshing every 3 seconds
               {latestAsOf
                 ? ` · updated ${fmtTimeSec(Date.parse(latestAsOf) / 1000)}`
                 : ""}
@@ -2569,7 +2569,7 @@ export function App() {
               price is falling, whether it looks ready to bounce back
               up. The green and red pills are Kalshi's live odds for
               this 15 minutes — the Yes price and 100 minus it —
-              refreshing every 10 seconds; when no Kalshi bet is open
+              refreshing every 3 seconds; when no Kalshi bet is open
               they show our best guess instead and say so. Each card
               shows two numbers — what the market thinks and what we
               think. A call happens only when our number beats the

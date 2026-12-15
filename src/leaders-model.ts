@@ -21,7 +21,7 @@
 // instead of staying jumpy to the last second.
 //
 // The random seed is fixed per window, so the same 4,000 paths are
-// reused on every 10-second poll — numbers move because prices and
+// reused on every 3-second poll — numbers move because prices and
 // time moved, not because the dice were re-rolled.
 
 export interface LeaderHistoryPoint {

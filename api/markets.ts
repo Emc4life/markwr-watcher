@@ -1,8 +1,11 @@
 // GET /api/markets — live prices, 15-minute candles and the matching
-// live Kalshi 15-minute contract for the 17 watched markets. No auth,
-// no account, no API keys: Yahoo Finance and Kalshi's public APIs.
+// live Kalshi 15-minute contract for the 17 watched markets. Yahoo
+// Finance plus Kalshi reads authenticated server-side with
+// Elisabeth's read-scoped API key when configured (public fallback
+// otherwise; the key never reaches the browser).
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { getMarkets, type Market } from "./lib/markets.js";
+import { kalshiAuthActive } from "./lib/kalshi-candles.js";
 import {
   MARKETS_WIRE_CANDLES,
   round2,
@@ -45,13 +48,14 @@ export default async function handler(
   try {
     const data = await getMarkets();
     // Public market data, nothing per-user: let Vercel's CDN share
-    // one fetch across all visitors for 5 seconds (stale up to 10s
-    // more while revalidating) instead of every 10s poll hitting
+    // one fetch across all visitors for 2 seconds (stale up to 5s
+    // more while revalidating) instead of every 3s poll hitting
     // Yahoo/Kalshi per serverless instance.
-    res.setHeader("Cache-Control", "public, s-maxage=5, stale-while-revalidate=10");
+    res.setHeader("Cache-Control", "public, s-maxage=2, stale-while-revalidate=5");
     res.status(200).json({
       markets: data.markets.map(wireMarket),
       serverTime: data.serverTime,
+      kalshiAuth: kalshiAuthActive(),
     });
   } catch (err) {
     res.status(502).json({

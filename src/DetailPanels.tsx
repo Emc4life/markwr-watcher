@@ -586,7 +586,7 @@ export function BigCards({
         sub={
           paused
             ? "The market is closed right now."
-            : "Updating every 10 seconds."
+            : "Updating every 3 seconds."
         }
         color={paused ? "var(--dim)" : undefined}
       />

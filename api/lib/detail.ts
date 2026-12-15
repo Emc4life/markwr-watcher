@@ -13,7 +13,7 @@
 // (total contracts that minute); the UI labels it as total volume
 // and never invents a split.
 //
-// Cached ~9s per symbol, just under the client's 10-second poll.
+// Cached ~2.5s per symbol, just under the client's 3-second poll.
 
 import {
   getSymbolCandles,
@@ -26,6 +26,7 @@ import {
   fetchBatchWindowCandles,
   fetchSeriesFee,
   KALSHI_BASE,
+  kalshiFetch,
   minuteYes,
   yesPriceFromBook,
   type RawOrderbook,
@@ -41,7 +42,7 @@ import {
   trimCandles,
 } from "../../src/payload.js";
 
-const CACHE_TTL_MS = 9_000;
+const CACHE_TTL_MS = 2_500;
 // 6 hours of 1-minute bars: enough history for the indicators to be
 // meaningful on the 1m/5m charts without a huge payload.
 const MINUTE_LOOKBACK_SEC = 6 * 3600;
@@ -197,10 +198,7 @@ async function fetchContract(
   const url =
     `${KALSHI_BASE}/markets?series_ticker=` +
     `${encodeURIComponent(entry.kalshiSeries)}&status=open&limit=10`;
-  const res = await fetch(url, {
-    headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(6000),
-  });
+  const res = await kalshiFetch(url, 6000);
   if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
   const json = (await res.json()) as {
     markets?: Array<Record<string, unknown>>;
@@ -269,10 +267,7 @@ async function fetchChance(
       `${KALSHI_BASE}/series/${encodeURIComponent(entry.kalshiSeries)}` +
       `/markets/${encodeURIComponent(ticker)}/candlesticks` +
       `?start_ts=${windowStart}&end_ts=${nowSec}&period_interval=1`;
-    const res = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(6000),
-    });
+    const res = await kalshiFetch(url, 6000);
     if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
     const json = (await res.json()) as { candlesticks?: KalshiCandle[] };
     candles = json.candlesticks ?? [];
@@ -308,10 +303,7 @@ async function fetchBook(ticker: string): Promise<DetailBook> {
   let book: RawOrderbook | undefined = batch?.get(ticker);
   if (!book) {
     const url = `${KALSHI_BASE}/markets/${encodeURIComponent(ticker)}/orderbook`;
-    const res = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(6000),
-    });
+    const res = await kalshiFetch(url, 6000);
     if (!res.ok) throw new Error(`Kalshi returned HTTP ${res.status}`);
     const json = (await res.json()) as { orderbook_fp?: RawOrderbook };
     book = json.orderbook_fp;

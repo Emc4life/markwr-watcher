@@ -15,6 +15,7 @@ import type { KalshiSignal } from "../../src/analysis.js";
 import {
   fetchWindowCandles,
   KALSHI_BASE,
+  kalshiFetch,
   knownTickerForClose,
   signalFromCandles,
 } from "./kalshi-candles.js";
@@ -114,10 +115,7 @@ export async function fetchKalshiTickerForWindow(
     `${encodeURIComponent(entry.kalshiSeries)}` +
     `&min_close_ts=${close - 60}&max_close_ts=${close + 60}&limit=10`;
   try {
-    const res = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(8000),
-    });
+    const res = await kalshiFetch(url, 8000);
     if (!res.ok) return { status: "error" };
     const json = (await res.json()) as {
       markets?: Array<Record<string, unknown>>;

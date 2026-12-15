@@ -2,7 +2,7 @@
 
 Live 15-minute candlestick charts and up/down calls for crypto and commodity markets, matched to the live Kalshi 15-minute contracts.
 
-**View-only market tracker.** It never trades, never places bets, and needs no account and no API keys. It watches the markets and tells you, in plain words, which way each one looks like it is going.
+**View-only market tracker.** It never trades and never places bets. It watches the markets and tells you, in plain words, which way each one looks like it is going.
 
 ## What it watches
 
@@ -19,14 +19,14 @@ Live 15-minute candlestick charts and up/down calls for crypto and commodity mar
 - **Stale data blocks calls loudly:** if a feed stops answering, the card shows a big STALE banner and no lean/call numbers are presented as live.
 - **Receipts:** cards and the detail view quote the scoreboard calibration for the current lean's decile ("when we said 70–80% UP, it ended UP X% of the time, out of N windows") once at least 30 finished windows are in that bucket; before that they say how many have been collected.
 - **Delayed commodities (since Dec 14, 2026):** all 8 Yahoo commodity futures feeds measured 10.0–11.6 minutes behind wall clock, and real-time public display is not licensable at reasonable cost (CME prohibits real-time display on public websites). Commodity cards stay for viewing, plainly labeled **"Delayed ~10 min"** — Kalshi's probability is live, our chart read is stale — and **edge calls are blocked on commodities** (live and recorder; no paper trades). Commodity windows are also excluded from new Brier scoreboard rows since Dec 14, 2026 (the model input is delayed; earlier rows include them). A commodity counts as trading while its last trade is within 25 minutes (delay plus slack); cards hide while contracts aren't trading, with a plain note naming what's closed, and return when futures trading resumes.
-- Data refreshes every 10 seconds; the candle-close countdown ticks every second.
+- Data refreshes every 3 seconds (Kalshi numbers; Yahoo prices cache ~9s server-side); the candle-close countdown ticks every second.
 - The **Leaders** tab follows Kalshi's Crypto Leader race: BTC, ETH, SOL, XRP and HYPE compete for the highest % gain in each 15-minute window. It shows the live race lines, the leader and margin, our model's probability that each coin finishes in front next to Kalshi's live Yes price, and who won the last 10 windows. Our probability is a correlated Monte Carlo: it replays the rest of the window 4,000 times using each coin's recent one-minute volatility and how the coins move together (no drift assumed), with the time left adjusted for Kalshi settling on the average price over the final minute.
 - Tap any market for the full detail view: a plain-words summary and the call's track record up top, then a live chart (1m / 5m / 15m candles, pinch/scroll to zoom, drag to pan) with toggleable indicators (EMA 9/21, Bollinger Bands, SuperTrend, RSI, MACD, Stochastic, Squeeze Momentum, WaveTrend), the strike line with crossed-strike diamonds, LEANING / EDGE markers, Kalshi volume and chance-of-Up panels, the live Kalshi order book, the last 10 finished windows with our call (or "no edge") next to each result, an edge-check panel showing the buffer math, and every number explained in short, plain sentences.
 
 ## Data sources
 
 - Underlying prices and 15-minute candles: Yahoo Finance chart API.
-- Kalshi contracts: Kalshi's public market API (no key). Each market shows its matching live Kalshi 15-minute contract — Yes price, Kalshi's target, and the live move against it. The detail view also reads Kalshi's public 1-minute candlesticks (chance of Up + total contracts traded per minute) and the public order book. The Leaders tab reads the `KXCRYPTOLEAD15M` series (one mutually exclusive event per window, five binary markets). Note Kalshi settles the race on CF Benchmarks prices averaged over the minute before the window start and end, while our live race lines use Yahoo prices from the window open, so tiny differences are possible.
+- Kalshi contracts: Kalshi's market API, read server-side with a read-scoped API key when `KALSHI_API_KEY_ID` / `KALSHI_PRIVATE_KEY` env vars are configured (Ed25519-signed requests, Dec 15, 2026 — authenticated rate-limit tier enables the 3-second poll; the key never reaches the browser and `/api/markets` reports only `kalshiAuth: true/false`). Without the env vars, or if Kalshi rejects the signature, every read falls back to the public unauthenticated path with identical semantics. Each market shows its matching live Kalshi 15-minute contract — Yes price, Kalshi's target, and the live move against it. The detail view also reads Kalshi's public 1-minute candlesticks (chance of Up + total contracts traded per minute) and the public order book. The Leaders tab reads the `KXCRYPTOLEAD15M` series (one mutually exclusive event per window, five binary markets). Note Kalshi settles the race on CF Benchmarks prices averaged over the minute before the window start and end, while our live race lines use Yahoo prices from the window open, so tiny differences are possible.
 - Browsers cannot fetch Yahoo Finance directly (no CORS), so all data fetching runs in serverless functions (`api/markets.ts` for the cards, `api/detail.ts` for one market's detail view, `api/leaders.ts` for the Leaders race). The browser only calls those same-origin endpoints.
 
 ## Live site
@@ -37,7 +37,7 @@ Live 15-minute candlestick charts and up/down calls for crypto and commodity mar
 
 The site is already deployed at the link above. To redeploy after changes, either:
 
-- **From GitHub** (once this repo is connected): import this repo into Vercel (Add New → Project → Import Git Repository) and deploy. No environment variables are needed — pushes to the main branch redeploy automatically.
+- **From GitHub** (once this repo is connected): import this repo into Vercel (Add New → Project → Import Git Repository) and deploy. Optional env vars `KALSHI_API_KEY_ID` / `KALSHI_PRIVATE_KEY` enable authenticated Kalshi reads (see Data sources); without them the public path is used. Pushes to the main branch redeploy automatically.
 - **From this folder**: `node scripts/upload-to-vercel.mjs` uploads the source files to Vercel, then create a production deployment from them with the Vercel connector (`create_deployment`, project `market-watcher`, target `production`).
 
 Or from the command line, with the [Vercel CLI](https://vercel.com/docs/cli):
@@ -100,6 +100,7 @@ npx tsx scripts/test-phase23.ts     # midpoint pricing, thin markets, receipts
 npx tsx scripts/test-golden.ts      # saved real windows with known answers
 npx tsx scripts/test-batch.ts       # batch endpoint parsing, fee multiplier
 npx tsx scripts/test-audit-fix.ts   # final-direction honesty, payload trims
+npx tsx scripts/test-kalshi-auth.ts # Ed25519 request signing, PEM paste normalization
 ```
 
 GitHub Actions runs these plus the production build on every push.

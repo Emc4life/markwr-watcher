@@ -245,7 +245,7 @@ export function LeadersView({
   const query = useQuery({
     queryKey: ["leaders"],
     queryFn: fetchLeaders,
-    refetchInterval: 10000,
+    refetchInterval: 3000,
     refetchIntervalInBackground: false,
   });
   const data = query.data;

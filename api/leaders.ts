@@ -1,7 +1,7 @@
 // GET /api/leaders — the Crypto Leader race: Yahoo 1-minute bars
 // and 15-minute candles for BTC/ETH/SOL/XRP/HYPE plus Kalshi's live
 // Crypto Leader Yes prices. Public endpoints only, no auth. Fetched
-// only while the Leaders section is open, polled every 10 seconds.
+// only while the Leaders section is open, polled every 3 seconds.
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { getLeaders, type LeadersData } from "./lib/leaders.js";
 import {
@@ -62,7 +62,7 @@ export default async function handler(
 ): Promise<void> {
   try {
     const data = await getLeaders();
-    res.setHeader("Cache-Control", "public, s-maxage=5, stale-while-revalidate=10");
+    res.setHeader("Cache-Control", "public, s-maxage=2, stale-while-revalidate=5");
     res.status(200).json(wireLeaders(data));
   } catch (err) {
     res.status(502).json({
