@@ -17,6 +17,8 @@ import {
 } from "lucide-react";
 import type { Analysis } from "./analysis";
 import {
+  COMMODITY_DELAY_LABEL,
+  COMMODITY_TRADING_MAX_AGE_SEC,
   EDGE_START_ELAPSED_SEC,
   type ConfirmedCall,
   type EdgeEvaluation,
@@ -100,6 +102,7 @@ function CallBadge({
   display = null,
   edgeNow = null,
   elapsedSec = 0,
+  delayed = false,
 }: {
   a: Analysis;
   big?: boolean;
@@ -107,6 +110,8 @@ function CallBadge({
   paused?: boolean;
   stale?: boolean;
   thin?: "spread" | "volume" | null;
+  /** Delayed commodity feed (~10 min): labeled, no edge calls. */
+  delayed?: boolean;
   /** The recorded edge call for this window, once it fired. */
   display?: ConfirmedCall | null;
   /** Live edge evaluation right now (for the no-edge gap). */
@@ -162,6 +167,33 @@ function CallBadge({
       >
         <Activity size={big ? 24 : 17} aria-hidden />
         <span>Still gathering candles…</span>
+      </div>
+    );
+  }
+  if (delayed) {
+    const leanDir = a.direction === "down" ? "down" : "up";
+    return (
+      <div
+        className={`rounded-lg font-mono font-bold ${
+          big ? "px-4 py-3 text-xl" : "px-3 py-2 text-sm"
+        }`}
+        style={{
+          color: "var(--warn)",
+          background: "color-mix(in srgb, var(--warn) 12%, transparent)",
+          border:
+            "1px dashed color-mix(in srgb, var(--warn) 60%, transparent)",
+        }}
+        aria-live="off"
+      >
+        <div className="flex items-center gap-2">
+          <TriangleAlert size={big ? 24 : 17} aria-hidden />
+          <span>{COMMODITY_DELAY_LABEL} — no edge call</span>
+        </div>
+        <div className="mt-1 font-sans text-xs font-normal opacity-85">
+          Kalshi's probability above is live; our chart read is about
+          10 minutes behind, so we make no call on commodities. Lean
+          would be {leanPct}% {leanDir === "up" ? "▲ UP" : "▼ DOWN"}.
+        </div>
       </div>
     );
   }
@@ -290,6 +322,7 @@ export function CallArea({
   thin = null,
   receipt = null,
   edgeNow = null,
+  delayed = false,
 }: {
   a: Analysis;
   big?: boolean;
@@ -300,10 +333,14 @@ export function CallArea({
   thin?: "spread" | "volume" | null;
   receipt?: string | null;
   edgeNow?: EdgeEvaluation | null;
+  delayed?: boolean;
 }) {
   const nowSec = useNowSec();
   const elapsedSec = nowSec - Math.floor(nowSec / 900) * 900;
-  const paused = marketTime == null || nowSec - marketTime > 180;
+  const paused =
+    marketTime == null ||
+    nowSec - marketTime >
+      (delayed ? COMMODITY_TRADING_MAX_AGE_SEC : 180);
   const hasEdge = display?.status === "edge";
   return (
     <>
@@ -317,6 +354,7 @@ export function CallArea({
         display={display}
         edgeNow={edgeNow}
         elapsedSec={elapsedSec}
+        delayed={delayed}
       />
       {!paused && !stale && <ProbLine a={a} />}
       {!paused && !stale && receipt && (
@@ -332,6 +370,13 @@ export function CallArea({
           The live feed stopped answering, so these numbers are the
           last ones received — not live. No lean and no call until it
           reconnects.
+        </p>
+      ) : delayed ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          Commodity price feeds run about 10 minutes behind, so our
+          chart read is stale even though Kalshi's probability is
+          live. No edge calls on commodities until a real-time feed
+          is in place.
         </p>
       ) : hasEdge ? (
         <>

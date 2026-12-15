@@ -498,9 +498,11 @@ export function scoreboardLine(stats: SharedStats | null): string {
     return `Scoreboard since Dec 13, 2026: we now log our probability and Kalshi's price at every window's 7-minute check and score both against the result (Brier score — lower is better). Not enough finished windows yet${pending > 0 ? ` (${pending} in progress)` : ""} — check back after a few hundred.`;
   }
   const base = `Scoreboard since Dec 13, 2026: our probability vs Kalshi's price, Brier score (lower is better) — us ${(sb.modelBrier ?? 0).toFixed(3)}, market ${(sb.marketBrier ?? 0).toFixed(3)}, over ${sb.n} finished window${sb.n === 1 ? "" : "s"}.`;
+  const note =
+    " Commodity windows are excluded since Dec 14, 2026 — their price feed is delayed ~10 min, so no edge calls there (earlier rows include them).";
   return sb.n < 100
-    ? `${base} Still early — this only means something after a few hundred windows.`
-    : base;
+    ? `${base} Still early — this only means something after a few hundred windows.${note}`
+    : `${base}${note}`;
 }
 
 /**
@@ -561,6 +563,23 @@ export function receiptLine(
 // Evaluated from minute 2 (opening noise) to the close; the first
 // firing is the window's recorded call.
 export const EDGE_SAFETY_PTS = 2;
+
+// Delayed commodities (Elisabeth's decision 2026-12-14): all 8
+// Yahoo commodity futures feeds measured 10.0-11.6 minutes behind
+// wall clock, and real-time public display is not licensable at
+// reasonable cost. Commodity cards stay for viewing, plainly
+// labeled; the Kalshi probability is live, our chart read is
+// stale, so edge calls are blocked on commodities (live +
+// recorder) and commodity windows are excluded from new Brier
+// scoreboard rows (the model input is delayed; rows logged
+// before Dec 14, 2026 include commodities). A commodity feed
+// counts as trading while its last trade is within 25 minutes
+// (the ~10-minute delay plus slack); older means closed.
+export const COMMODITY_DELAY_LABEL = "Delayed ~10 min";
+export const COMMODITY_TRADING_MAX_AGE_SEC = 1500;
+export function isDelayedCommodity(kind: string): boolean {
+  return kind === "commodity";
+}
 export const EDGE_START_ELAPSED_SEC = 120;
 
 export function kalshiFeePts(priceCents: number): number {

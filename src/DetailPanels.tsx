@@ -332,9 +332,11 @@ export interface PastCycle {
 export function PastCyclesPanel({
   symbol,
   cycles,
+  delayed = false,
 }: {
   symbol: string;
   cycles: PastCycle[];
+  delayed?: boolean;
 }) {
   return (
     <section
@@ -394,6 +396,8 @@ export function PastCyclesPanel({
                             ? "sat out — too thin (old rules)"
                             : "sat out — too flippy (old rules)"}
                         </span>
+                      ) : delayed ? (
+                        "no call — delayed feed"
                       ) : (
                         "no edge"
                       )
@@ -433,6 +437,9 @@ export function PastCyclesPanel({
         safety — "no edge" windows are the market looking right,
         and edge calls show their paper result. Older rows are
         from the previous locked-call rules.
+        {delayed
+          ? " Since Dec 14, 2026 commodities get no edge calls: their price feed is delayed ~10 min, so our chart read is stale (Kalshi's probability stays live)."
+          : ""}
       </p>
     </section>
   );
@@ -445,11 +452,13 @@ export function EdgePanel({
   display,
   thin,
   elapsedSec,
+  delayed = false,
 }: {
   edgeNow: EdgeEvaluation | null;
   display: ConfirmedCall | null;
   thin: "spread" | "volume" | null;
   elapsedSec: number;
+  delayed?: boolean;
 }) {
   const fired = display?.status === "edge";
   return (
@@ -468,7 +477,14 @@ export function EdgePanel({
         the market price is hard, so most windows the answer is no
         call, and the paper-trading scoreboard keeps the receipts.
       </p>
-      {fired ? (
+      {delayed ? (
+        <p className="mt-2 text-sm font-semibold text-[var(--text)]">
+          Blocked on commodities: the price feed is delayed ~10
+          min, so our chart read is stale and no edge call is made
+          here, however big the gap looks. Kalshi's probability
+          above is live.
+        </p>
+      ) : fired ? (
         <p className="mt-2 text-sm font-semibold text-[var(--text)]">
           Edge fired this window: {display.edgeDir === "up" ? "▲ UP" : "▼ DOWN"},
           paper trade at ask {fmtCents(display.edgeAsk)}, edge +

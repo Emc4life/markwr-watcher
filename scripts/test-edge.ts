@@ -2,7 +2,11 @@
 // side, no-ask fallback, paper P&L, summary aggregation.
 // Run: npx tsx scripts/test-edge.ts
 import {
+  COMMODITY_DELAY_LABEL,
+  COMMODITY_TRADING_MAX_AGE_SEC,
   EDGE_SAFETY_PTS,
+  isDelayedCommodity,
+  scoreboardLine,
   edgeSummary,
   evaluateEdge,
   kalshiFeePts,
@@ -146,6 +150,34 @@ check(
 check(
   "paper line empty state",
   paperLine(null).includes("no edge calls yet"),
+);
+
+// --- Delayed commodities: labeled, edge-blocked (2026-12-14) ---
+check("commodity is delayed", isDelayedCommodity("commodity"));
+check("crypto is not delayed", !isDelayedCommodity("crypto"));
+check(
+  "delay label wording",
+  COMMODITY_DELAY_LABEL === "Delayed ~10 min",
+);
+check(
+  "trading window covers the ~10-14 min delay",
+  COMMODITY_TRADING_MAX_AGE_SEC >= 14 * 60 &&
+    COMMODITY_TRADING_MAX_AGE_SEC <= 30 * 60,
+);
+check(
+  "scoreboard line notes commodity exclusion",
+  scoreboardLine({
+    scoreboard: {
+      since: "2026-12-13",
+      n: 313,
+      pending: 0,
+      modelBrier: 0.159,
+      marketBrier: 0.157,
+      perMarket: {},
+      calibration: [],
+      modelVersions: ["edge-v1-2026-12-13"],
+    },
+  } as never).includes("Commodity windows are excluded since Dec 14, 2026"),
 );
 
 if (failures > 0) {

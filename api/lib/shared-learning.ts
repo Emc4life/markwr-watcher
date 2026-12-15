@@ -52,6 +52,7 @@ import {
   evaluateEdge,
   flipBucket,
   isCallLive,
+  isDelayedCommodity,
   kalshiSignal,
   liveCandles,
   paperPnlPts,
@@ -536,6 +537,20 @@ async function evaluateEdgeWindow(
     ? 15
     : Math.min(15, Math.floor((nowSec - w) / 60));
   if (upTo <= checked) return false;
+  // Delayed commodities (2026-12-14): Yahoo futures feeds run
+  // ~10 minutes behind, so the chart read is stale. No edge
+  // calls, no paper trades, and no new Brier scoreboard rows
+  // for commodities (the model input is delayed; rows logged
+  // before Dec 14 include them). Mark checked so we don't spin.
+  if (isDelayedCommodity(m.kind)) {
+    state.edgeChecked[key] = upTo;
+    if (closed) delete state.edgeChecked[key];
+    notes.push({
+      symbol: m.symbol,
+      note: `window ${w}: commodity feed delayed ~10 min — edge calls blocked, no scoreboard row`,
+    });
+    return true;
+  }
   const prior = m.candles.filter((c) => c.t < w);
   if (prior.length < 30) {
     notes.push({

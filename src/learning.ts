@@ -27,6 +27,7 @@ import {
   evaluateEdge,
   fetchSharedStats,
   flipBucket,
+  isDelayedCommodity,
   kalshiSignal,
   liveCandles,
   paperPnlPts,
@@ -43,12 +44,15 @@ import {
 // Re-exported so existing imports from "./learning" keep working.
 export {
   accuracyByConfidence,
+  COMMODITY_DELAY_LABEL,
+  COMMODITY_TRADING_MAX_AGE_SEC,
   EDGE_SAFETY_PTS,
   EDGE_START_ELAPSED_SEC,
   evaluateEdge,
   flipBucket,
   holdLine,
   holdStats,
+  isDelayedCommodity,
   kalshiFeePts,
   kalshiSignal,
   learningNote,
@@ -303,6 +307,9 @@ export function useCallLearning(markets: MarketData[]): {
         publish(m.symbol, entry);
       }
 
+      // Delayed commodities never fire edge calls (2026-12-14):
+      // the chart read is ~10 minutes stale.
+      if (isDelayedCommodity(m.kind)) continue;
       if (!fresh || windowId !== wallWindow) continue;
       if (elapsed < EDGE_START_ELAPSED_SEC) continue;
       if (entry.call.status === "edge") continue;

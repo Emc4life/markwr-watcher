@@ -55,7 +55,7 @@ const STEPS: Step[] = [
   {
     icon: Clock,
     title: "Mostly, no call — and that's the point",
-    body: "A call happens only when our number beats the price you'd actually pay (the ask) by more than Kalshi's fee + the spread + a safety margin. Most windows the honest answer is \"Market looks right — no edge\", with both numbers still showing. When our model does disagree enough to speak, the card says EDGE: UP or EDGE: DOWN, and that call is logged as a paper trade at the ask. Disagreement is not proven edge — backtests say beating the market price is hard — so the paper-trading scoreboard at the bottom keeps the receipts in public.",
+    body: "A call happens only when our number beats the price you'd actually pay (the ask) by more than Kalshi's fee + the spread + a safety margin. Most windows the honest answer is \"Market looks right — no edge\", with both numbers still showing. When our model does disagree enough to speak, the card says EDGE: UP or EDGE: DOWN, and that call is logged as a paper trade at the ask. Disagreement is not proven edge — backtests say beating the market price is hard — so the paper-trading scoreboard at the bottom keeps the receipts in public. Commodity cards (gold, oil, and friends) are labeled Delayed ~10 min: their price feed runs about 10 minutes behind, so our chart read there is stale — Kalshi's probability is live — and no edge calls are made on commodities.",
   },
   {
     icon: MousePointerClick,

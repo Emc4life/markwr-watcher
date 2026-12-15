@@ -71,7 +71,10 @@ import {
 import { DonateButton, Welcome } from "./Welcome";
 import {
   accuracyByConfidence,
+  COMMODITY_DELAY_LABEL,
+  COMMODITY_TRADING_MAX_AGE_SEC,
   evaluateEdge,
+  isDelayedCommodity,
   holdLine,
   kalshiSignal,
   learningNote,
@@ -261,6 +264,16 @@ function MarketClock({
 function FeedChip({ m }: { m: MarketData }) {
   const nowSec = useNowSec();
   const age = m.marketTime != null ? nowSec - m.marketTime : Infinity;
+  if (
+    isDelayedCommodity(m.kind) &&
+    age <= COMMODITY_TRADING_MAX_AGE_SEC
+  ) {
+    return (
+      <span className="font-mono text-xs font-bold text-[var(--warn)]">
+        {COMMODITY_DELAY_LABEL}
+      </span>
+    );
+  }
   if (age <= 180) {
     return (
       <span className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-[var(--up)]">
@@ -802,8 +815,9 @@ const MarketCard = memo(function MarketCard({
       )
     : null;
   const sig = kalshiSignal(m);
+  const delayed = isDelayedCommodity(m.kind);
   const edgeNow =
-    a.ready && sig && thin == null
+    a.ready && sig && thin == null && !delayed
       ? evaluateEdge({
           modelProbUp: a.adjustedProbUp,
           yesBid: sig.yesBid,
@@ -890,6 +904,7 @@ const MarketCard = memo(function MarketCard({
               thin={thin}
               receipt={receipt?.sufficient ? receipt.text : null}
               edgeNow={edgeNow}
+              delayed={delayed}
             />
           </div>
 
@@ -1021,7 +1036,9 @@ function MarketDetail({
   const windowStart = Math.floor(nowSec / 900) * 900;
   const elapsed = nowSec - windowStart;
   const feedAge = m.marketTime != null ? nowSec - m.marketTime : Infinity;
-  const paused = feedAge > 180;
+  const delayed = isDelayedCommodity(m.kind);
+  const paused =
+    feedAge > (delayed ? COMMODITY_TRADING_MAX_AGE_SEC : 180);
   const staleFeed = !paused && (m.stale || (m.kalshi?.stale ?? false));
   const thin = paused ? null : thinFor(m, nowSec);
   const closesIn = paused ? null : windowStart + 900 - nowSec;
@@ -1035,7 +1052,7 @@ function MarketDetail({
       : "up";
   const sigDetail = kalshiSignal(m);
   const edgeNow =
-    a.ready && sigDetail && thin == null
+    a.ready && sigDetail && thin == null && !delayed
       ? evaluateEdge({
           modelProbUp: a.adjustedProbUp,
           yesBid: sigDetail.yesBid,
@@ -1430,7 +1447,9 @@ function MarketDetail({
     ? `${m.name} is paused — the market is closed right now, so there's no lean. It wakes up on its own when trading starts again.`
     : staleFeed
       ? `⚠ Stale data — the live feed for ${m.name} stopped answering, so there is no lean and no call until it reconnects. The numbers below are the last ones received, not live.`
-      : thin != null && !hasEdge
+      : delayed && a.ready
+        ? `${m.name} price feed is delayed about 10 minutes, so our chart read is stale and we make no edge call on commodities. Kalshi's probability is live.${kalshiClause}`
+        : thin != null && !hasEdge
         ? `Too thin to call — ${thin === "spread" ? "the bid-ask spread is too wide" : "too few contracts have traded"} on ${m.name} right now, so we make no call this window. The lean would be ${effDir === "up" ? "UP" : "DOWN"}, ${leanPct}%, shown grayed below.${kalshiClause}`
         : !a.ready
           ? `Still gathering candles for ${m.name} — the read firms up after about 30 candles.`
@@ -1528,8 +1547,10 @@ function MarketDetail({
   const yesNow = m.kalshi?.yesPrice ?? detail?.kalshi?.yesPrice ?? null;
   const callSub = paused
     ? "no lean while the market is closed"
-    : staleFeed
-      ? "stale data — no call"
+    : delayed
+      ? `${COMMODITY_DELAY_LABEL} — no edge call`
+      : staleFeed
+        ? "stale data — no call"
       : hasEdge
         ? `paper trade at ask ${fmtCents(display?.edgeAsk ?? null)} · Yes ${fmtCents(yesNow)} now`
         : thin != null
@@ -1544,6 +1565,8 @@ function MarketDetail({
       eventParts.push(
         `Edge ${effDir === "up" ? "▲ Up" : "▼ Down"} fired ${fmtAgoClock(windowStart + display.edgeElapsedSec, nowSec)}`,
       );
+    } else if (delayed) {
+      eventParts.push(`${COMMODITY_DELAY_LABEL} — no edge call`);
     } else if (thin != null) {
       eventParts.push("Too thin to call");
     } else {
@@ -1610,6 +1633,10 @@ function MarketDetail({
           ) : staleFeed ? (
             <span className="font-mono text-sm font-bold text-[var(--warn)]">
               ⚠ STALE — no call
+            </span>
+          ) : delayed ? (
+            <span className="font-mono text-sm font-bold text-[var(--warn)]">
+              {COMMODITY_DELAY_LABEL} — no edge call
             </span>
           ) : thin != null && !hasEdge ? (
             <span className="font-mono text-sm font-bold text-[var(--dim)]">
@@ -1704,6 +1731,7 @@ function MarketDetail({
           stale={staleFeed}
           thin={thin}
           edgeNow={edgeNow}
+          delayed={delayed}
         />
       </div>
 
@@ -1911,13 +1939,18 @@ function MarketDetail({
         error={detail?.bookError ?? detail?.kalshiError ?? null}
       />
 
-      <PastCyclesPanel symbol={m.symbol} cycles={pastCycles} />
+      <PastCyclesPanel
+        symbol={m.symbol}
+        cycles={pastCycles}
+        delayed={delayed}
+      />
 
       <EdgePanel
         edgeNow={edgeNow}
         display={display}
         thin={thin}
         elapsedSec={elapsed}
+        delayed={delayed}
       />
 
       <BigCards
@@ -1930,10 +1963,12 @@ function MarketDetail({
         callLabel={
           paused
             ? "PAUSED"
-            : staleFeed
-              ? "⚠ STALE"
-              : thin != null && !hasEdge
-                ? "TOO THIN"
+            : delayed
+              ? COMMODITY_DELAY_LABEL.toUpperCase()
+              : staleFeed
+                ? "⚠ STALE"
+                : thin != null && !hasEdge
+                  ? "TOO THIN"
                 : !a.ready
                   ? "—"
                   : hasEdge
@@ -2332,10 +2367,14 @@ export function App() {
   // (exchange closed): a wall of PAUSED cards helps nobody. A plain
   // note names what's closed instead. They return on their own
   // when trading resumes.
+  // Commodity feeds run ~10 minutes delayed, so "closed" means
+  // no trade for 25+ minutes — delayed-but-trading cards stay
+  // visible, labeled Delayed ~10 min, with edge calls blocked.
   const closedCommodities = markets.filter(
     (x) =>
       x.kind === "commodity" &&
-      (x.marketTime == null || nowSec - x.marketTime > 180),
+      (x.marketTime == null ||
+        nowSec - x.marketTime > COMMODITY_TRADING_MAX_AGE_SEC),
   );
   const visible = (
     tab === "all" || tab === "leaders"
@@ -2531,7 +2570,11 @@ export function App() {
               are logged as paper trades and scored in public below.
               Our number starts from Kalshi's Yes midpoint — the
               market's probability of UP — adjusted by at most 10
-              points for the price trend. Prices: Yahoo Finance and
+              points for the price trend. Commodity cards are
+              labeled Delayed ~10 min: their price feed runs about
+              10 minutes behind, so our chart read there is stale
+              (Kalshi's probability is live) and no edge calls are
+              made on commodities. Prices: Yahoo Finance and
               Kalshi. Educational tool — not financial advice; trade
               responsibly.
             </p>
