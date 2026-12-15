@@ -132,6 +132,9 @@ export interface DetailData {
   serverTime: number;
   windowStart: number;
   minuteBars: DetailBar[];
+  // 15-minute candles (96) for the detail chart; absent on older
+  // payloads, where the markets payload's candles are the fallback.
+  candles?: DetailBar[];
   minuteError: string | null;
   kalshi: DetailKalshi | null;
   kalshiError: string | null;

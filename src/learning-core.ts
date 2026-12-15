@@ -26,6 +26,12 @@ export interface WindowOutcome {
   flip: FlipBucket; // flip-risk bucket at the call
   flips: number; // confirmed flips after the call (legacy locked era)
   flipAtMin?: number | null;
+  // Whether `final` was honestly recomputed/observed at the close.
+  // Edge rows recorded before 2026-12-15 wrote final = call direction
+  // by construction (the audit honesty bug); they carry no marker
+  // and are excluded from held/flipped counts. Legacy locked rows
+  // (no kind) recomputed final at close, so absence means known.
+  finalKnown?: boolean;
   out: CallDir; // actual outcome: closed candle's close vs its open
   // Edge-era fields (absent on legacy locked-call outcomes):
   kind?: "edge" | "locked";
@@ -169,7 +175,15 @@ export function thinReason(
 
 export interface HoldStats {
   held: number;
-  total: number;
+  total: number; // rows whose final direction is honestly known
+  excluded: number; // legacy edge rows with tautological final
+  finished: number; // all finished rows, known + excluded
+}
+
+/** True when the row's final direction was recomputed at the close
+ *  (locked era, and edge rows since the 2026-12-15 honesty fix). */
+export function isFinalKnown(o: WindowOutcome): boolean {
+  return o.kind !== "edge" || o.finalKnown === true;
 }
 
 export function holdStats(
@@ -179,8 +193,14 @@ export function holdStats(
   const list = symbol
     ? state.outcomes.filter((o) => o.s === symbol)
     : state.outcomes;
-  const held = list.filter((o) => o.first === o.final).length;
-  return { held, total: list.length };
+  const known = list.filter(isFinalKnown);
+  const held = known.filter((o) => o.first === o.final).length;
+  return {
+    held,
+    total: known.length,
+    excluded: list.length - known.length,
+    finished: list.length,
+  };
 }
 
 /** "Calls like this one have held 8 times out of 10." — null until
@@ -223,11 +243,15 @@ export function accuracyByConfidence(
 
 /** Dashboard scorecard line — null until the first window finishes. */
 export function scorecardLine(state: LearningState): string | null {
-  const { held, total } = holdStats(state);
-  if (total === 0) return null;
+  const { held, total, excluded, finished } = holdStats(state);
+  if (finished === 0) return null;
   const flipped = total - held;
   const satOut = state.satOuts?.length ?? 0;
-  return `So far on this device: ${total} call${total === 1 ? "" : "s"} finished — ${held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}. Note: eras — before Dec 13, 2026 calls followed the Yes price's movement; then level-based locked calls; since Dec 13, 2026 edge-only calls (speak only when our probability beats the ask by more than fees + spread + safety). The track record mixes eras during the transition.`;
+  const heldPart =
+    total > 0
+      ? `${held} of ${total} with a known final direction held to the end, ${flipped} flipped`
+      : "no calls with a known final direction yet";
+  return `So far on this device: ${finished} call${finished === 1 ? "" : "s"} finished — ${heldPart}${excluded > 0 ? `; ${excluded} earlier edge call${excluded === 1 ? "" : "s"} excluded from held/flipped (their final direction was not recomputed before Dec 15, 2026)` : ""}${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}. Note: eras — before Dec 13, 2026 calls followed the Yes price's movement; then level-based locked calls; since Dec 13, 2026 edge-only calls (speak only when our probability beats the ask by more than fees + spread + safety). The track record mixes eras during the transition.`;
 }
 
 // --- Shared (server-side) stats --------------------------------------
@@ -242,6 +266,12 @@ export interface SharedStats {
   updatedAt: string | null;
   total: number;
   held: number;
+  // Denominator for held: rows whose final direction was honestly
+  // recomputed at the close. heldExcluded = legacy edge rows whose
+  // final was written as the call direction (pre-2026-12-15) and
+  // are excluded from held/flipped. Absent on older payloads.
+  heldTotal?: number;
+  heldExcluded?: number;
   perMarket: Record<string, { held: number; total: number }>;
   accuracy: Record<StrengthBucket, { right: number; total: number }>;
   // Detail-view extras (additive; older payloads may not carry them):
@@ -260,6 +290,7 @@ export interface SharedStats {
       conf: StrengthBucket;
       flips: number;
       flipAtMin?: number | null;
+      finalKnown?: boolean;
       out: CallDir;
     }>
   >;
@@ -348,9 +379,15 @@ export function sharedHoldLine(
 /** Shared scorecard line — null until the shared store has any outcome. */
 export function sharedScorecardLine(stats: SharedStats | null): string | null {
   if (!stats || stats.total === 0) return null;
-  const flipped = stats.total - stats.held;
+  const heldTotal = stats.heldTotal ?? stats.total;
+  const excluded = stats.heldExcluded ?? 0;
+  const flipped = heldTotal - stats.held;
   const satOut = stats.satOut ?? 0;
-  return `Shared learning: ${stats.total} locked call${stats.total === 1 ? "" : "s"} finished — ${stats.held} held to the end, ${flipped} flipped${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}. Note: eras — before Dec 13, 2026 calls followed the Yes price's movement; then level-based locked calls; since Dec 13, 2026 edge-only calls (speak only when our probability beats the ask by more than fees + spread + safety). The track record mixes eras during the transition.`;
+  const heldPart =
+    heldTotal > 0
+      ? `${stats.held} of ${heldTotal} with a known final direction held to the end, ${flipped} flipped`
+      : "no calls with a known final direction yet";
+  return `Shared learning: ${stats.total} call${stats.total === 1 ? "" : "s"} finished — ${heldPart}${excluded > 0 ? `; ${excluded} earlier edge call${excluded === 1 ? "" : "s"} excluded from held/flipped (their final direction was not recomputed at the close before Dec 15, 2026, so held/flipped before that fix is not comparable — accuracy and paper P&L are unaffected)` : ""}${satOut > 0 ? `; we sat out ${satOut} window${satOut === 1 ? "" : "s"} for flip risk` : ""}. Note: eras — before Dec 13, 2026 calls followed the Yes price's movement; then level-based locked calls; since Dec 13, 2026 edge-only calls (speak only when our probability beats the ask by more than fees + spread + safety). The track record mixes eras during the transition.`;
 }
 
 /** Shared accuracy for one confidence bucket — null when no shared stats. */
@@ -407,6 +444,10 @@ export interface ScoreboardSummary {
 
 export const SCOREBOARD_SINCE = "2026-12-13";
 
+const round2 = (x: number) => Math.round(x * 100) / 100;
+const round6 = (x: number) => Math.round(x * 1e6) / 1e6;
+const round6OrNull = (x: number | null) => (x == null ? null : round6(x));
+
 /** Brier score of percent probabilities against outcomes; null when empty. */
 export function brierScore(
   rows: Array<{ probUp: number; out: CallDir }>,
@@ -437,14 +478,18 @@ export function calibrationBuckets(
       n: inBucket.length,
       avgPredicted:
         inBucket.length > 0
-          ? inBucket.reduce((a, r) => a + r.modelProbUp, 0) /
-            inBucket.length
+          ? round2(
+              inBucket.reduce((a, r) => a + r.modelProbUp, 0) /
+                inBucket.length,
+            )
           : null,
       actualFreq:
         inBucket.length > 0
-          ? (inBucket.filter((r) => r.out === "up").length /
-              inBucket.length) *
-            100
+          ? round2(
+              (inBucket.filter((r) => r.out === "up").length /
+                inBucket.length) *
+                100,
+            )
           : null,
     });
   }
@@ -465,24 +510,26 @@ export function scoreboardSummary(
   for (const [s, list] of byMarket) {
     perMarket[s] = {
       n: list.length,
-      modelBrier:
+      modelBrier: round6(
         brierScore(list.map((r) => ({ probUp: r.modelProbUp, out: r.out }))) ??
-        0,
-      marketBrier:
+          0,
+      ),
+      marketBrier: round6(
         brierScore(
           list.map((r) => ({ probUp: r.marketProbUp, out: r.out })),
         ) ?? 0,
+      ),
     };
   }
   return {
     since: SCOREBOARD_SINCE,
     n: rows.length,
     pending,
-    modelBrier: brierScore(
-      rows.map((r) => ({ probUp: r.modelProbUp, out: r.out })),
+    modelBrier: round6OrNull(
+      brierScore(rows.map((r) => ({ probUp: r.modelProbUp, out: r.out }))),
     ),
-    marketBrier: brierScore(
-      rows.map((r) => ({ probUp: r.marketProbUp, out: r.out })),
+    marketBrier: round6OrNull(
+      brierScore(rows.map((r) => ({ probUp: r.marketProbUp, out: r.out }))),
     ),
     perMarket,
     calibration: calibrationBuckets(rows),
@@ -683,7 +730,16 @@ export function edgeSummary(rows: EdgeCallRecord[]): EdgeSummary {
     list.push(r);
     recent[r.s] = list.slice(-12);
   }
-  return { calls: rows.length, wins, pnlPts, perMarket, recent };
+  for (const pm of Object.values(perMarket)) {
+    pm.pnlPts = round2(pm.pnlPts);
+  }
+  return {
+    calls: rows.length,
+    wins,
+    pnlPts: round2(pnlPts),
+    perMarket,
+    recent,
+  };
 }
 
 /** Plain-words paper-trading line. Honest about sample size. */

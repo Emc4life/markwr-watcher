@@ -71,6 +71,23 @@ orderbooks in the detail view. A warm poll is 1 Kalshi request
 (was 17); every batch path falls back to the original per-market
 call on failure, so data semantics never change.
 
+## Audit fixes (Dec 15, 2026)
+
+- **Held/flipped honesty:** edge outcomes now recompute the final
+  direction at the close from complete data (minute-by-minute
+  reconstruction, same analyze() as the site). Before this fix the
+  recorder wrote final = call direction, so "held" was true by
+  construction; those earlier edge rows are excluded from
+  held/flipped counts and the scorecard line says so. Accuracy and
+  paper P&L were always computed from the actual outcome and are
+  unaffected.
+- **Payload:** /api/markets sends the last 56 candles per market
+  with OHLC rounded to 6 significant figures (was 120 candles at
+  full float precision, ~235 KB per 10s poll; target <= 80 KB).
+  The detail view's 96-candle 15m chart sources candles from
+  /api/detail. Internal recorder data keeps full precision and
+  120 candles.
+
 ## Tests
 
 ```bash
@@ -82,6 +99,7 @@ npx tsx scripts/test-scoreboard.ts  # Brier scoreboard math
 npx tsx scripts/test-phase23.ts     # midpoint pricing, thin markets, receipts
 npx tsx scripts/test-golden.ts      # saved real windows with known answers
 npx tsx scripts/test-batch.ts       # batch endpoint parsing, fee multiplier
+npx tsx scripts/test-audit-fix.ts   # final-direction honesty, payload trims
 ```
 
 GitHub Actions runs these plus the production build on every push.

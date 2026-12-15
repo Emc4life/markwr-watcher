@@ -76,6 +76,7 @@ import {
   evaluateEdge,
   isDelayedCommodity,
   holdLine,
+  isFinalKnown,
   kalshiSignal,
   learningNote,
   liveCandles,
@@ -93,6 +94,7 @@ import {
   type LearningState,
   type SharedStats,
   type StrengthBucket,
+  type WindowOutcome,
 } from "./learning";
 import {
 fmtCents,
@@ -1121,8 +1123,10 @@ function MarketDetail({
   const chartCandles = useMemo(() => {
     if (effTimeframe === "1m") return minuteBars;
     if (effTimeframe === "5m") return aggregateBars(minuteBars, 5);
-    return candles.slice(-96);
-  }, [effTimeframe, minuteBars, candles]);
+    // 96-candle 15m chart sources from /api/detail; the markets
+    // payload only carries 56 candles (payload trim 2026-12-15).
+    return (detail?.candles ?? candles).slice(-96);
+  }, [effTimeframe, minuteBars, candles, detail]);
   const chartSpanSec =
     effTimeframe === "1m" ? 60 : effTimeframe === "5m" ? 300 : 900;
   const defaultCount =
@@ -1531,7 +1535,10 @@ function MarketDetail({
           end: c.c,
           result: (c.c > c.o ? "up" : "down") as "up" | "down",
           call: edgeRec ? edgeRec.dir : rec ? rec.first : null,
-          held: rec ? rec.first === rec.final : null,
+          held:
+            rec && isFinalKnown(rec as WindowOutcome)
+              ? rec.first === rec.final
+              : null,
           right: edgeRec
             ? edgeRec.dir === edgeRec.out
             : rec

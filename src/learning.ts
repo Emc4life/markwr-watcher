@@ -52,6 +52,7 @@ export {
   flipBucket,
   holdLine,
   holdStats,
+  isFinalKnown,
   isDelayedCommodity,
   kalshiFeePts,
   kalshiSignal,
@@ -201,10 +202,30 @@ interface TrackEntry {
   call: ConfirmedCall;
   conf: StrengthBucket | null;
   flipRisk: number | null;
+  // Direction tracking after the edge call fires, for an honest
+  // final/flips at rollover (2026-12-15): last confirmed direction
+  // (2-poll confirmation), when it was last observed, flip count.
+  lastDir: CallDir | null;
+  pendingDir: CallDir | null;
+  pendingCount: number;
+  flips: number;
+  flipAtMin: number | null;
+  lastObservedElapsed: number | null;
 }
 
 function newEntry(windowId: number): TrackEntry {
-  return { windowId, call: pendingCall(), conf: null, flipRisk: null };
+  return {
+    windowId,
+    call: pendingCall(),
+    conf: null,
+    flipRisk: null,
+    lastDir: null,
+    pendingDir: null,
+    pendingCount: 0,
+    flips: 0,
+    flipAtMin: null,
+    lastObservedElapsed: null,
+  };
 }
 
 /**
@@ -275,11 +296,20 @@ export function useCallLearning(markets: MarketData[]): {
               s: m.symbol,
               w: prev.windowId,
               first: prev.call.edgeDir as CallDir,
-              final: prev.call.edgeDir as CallDir,
+              // Final = last confirmed direction this device
+              // observed; only claimed as known when it was seen
+              // in the window's final minute. Otherwise the row
+              // is excluded from held/flipped (honesty fix
+              // 2026-12-15 — final used to be copied from the
+              // call direction by construction).
+              final: prev.lastDir ?? (prev.call.edgeDir as CallDir),
               conf: prev.conf ?? "Weak",
               flip: flipBucket(prev.flipRisk ?? 50),
-              flips: 0,
-              flipAtMin: null,
+              flips: prev.flips,
+              flipAtMin: prev.flipAtMin,
+              finalKnown:
+                prev.lastDir != null &&
+                (prev.lastObservedElapsed ?? 0) >= 840,
               out,
               kind: "edge",
               edgeMinute: Math.floor(
@@ -313,7 +343,6 @@ export function useCallLearning(markets: MarketData[]): {
       if (isDelayedCommodity(m.kind)) continue;
       if (!fresh || windowId !== wallWindow) continue;
       if (elapsed < EDGE_START_ELAPSED_SEC) continue;
-      if (entry.call.status === "edge") continue;
       const sig = kalshiSignal(m);
       if (!sig || thinReason(sig.yesSpread, sig.yesVolume) != null) {
         continue;
@@ -322,6 +351,40 @@ export function useCallLearning(markets: MarketData[]): {
         secondsRemaining: 900 - elapsed,
       });
       if (!a.ready || a.marketProbUp == null) continue;
+      if (entry.call.status === "edge") {
+        // Observe the direction for honest final/flips accounting:
+        // a new direction needs 2 polls in a row to count.
+        if (a.direction === "up" || a.direction === "down") {
+          const dir = a.direction as CallDir;
+          entry.lastObservedElapsed = elapsed;
+          if (entry.lastDir == null) {
+            entry.lastDir = dir;
+          } else if (dir !== entry.lastDir) {
+            if (entry.pendingDir === dir) {
+              entry.pendingCount += 1;
+              if (entry.pendingCount >= 2) {
+                entry.lastDir = dir;
+                entry.flips += 1;
+                if (
+                  entry.flipAtMin == null &&
+                  dir !== entry.call.edgeDir
+                ) {
+                  entry.flipAtMin = Math.floor(elapsed / 60);
+                }
+                entry.pendingDir = null;
+                entry.pendingCount = 0;
+              }
+            } else {
+              entry.pendingDir = dir;
+              entry.pendingCount = 1;
+            }
+          } else {
+            entry.pendingDir = null;
+            entry.pendingCount = 0;
+          }
+        }
+        continue;
+      }
       const edge = evaluateEdge({
         modelProbUp: a.adjustedProbUp,
         yesBid: sig.yesBid,
@@ -331,6 +394,8 @@ export function useCallLearning(markets: MarketData[]): {
       if (!edge || !edge.fires) continue;
       entry.conf = a.strengthLabel as StrengthBucket;
       entry.flipRisk = a.flipRisk;
+      entry.lastDir = edge.dir;
+      entry.lastObservedElapsed = elapsed;
       entry.call = {
         status: "edge",
         edgeDir: edge.dir,

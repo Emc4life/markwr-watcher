@@ -69,8 +69,8 @@ check("summary n", sum.n === 3);
 check("summary pending", sum.pending === 2);
 check("summary since", sum.since === "2026-12-13");
 // model: (0.04 + 0.09 + 0.0025)/3 ; market: (0.09 + 0.16 + 0.01)/3
-check("model brier", approx(sum.modelBrier, 0.1325 / 3), String(sum.modelBrier));
-check("market brier", approx(sum.marketBrier, 0.26 / 3), String(sum.marketBrier));
+check("model brier", approx(sum.modelBrier, 0.1325 / 3, 1e-6), String(sum.modelBrier));
+check("market brier", approx(sum.marketBrier, 0.26 / 3, 1e-6), String(sum.marketBrier));
 check("per-market BTC n", sum.perMarket["BTC-USD"]?.n === 2);
 check(
   "per-market BTC model brier",

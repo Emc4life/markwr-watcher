@@ -34,6 +34,12 @@ import {
   loadState,
   reconstructFlipMinute,
 } from "./shared-learning.js";
+import {
+  DETAIL_WIRE_CANDLES,
+  round2,
+  roundInt,
+  trimCandles,
+} from "../../src/payload.js";
 
 const CACHE_TTL_MS = 9_000;
 // 6 hours of 1-minute bars: enough history for the indicators to be
@@ -87,6 +93,9 @@ export interface DetailData {
   serverTime: number; // epoch ms
   windowStart: number; // epoch seconds
   minuteBars: DetailBar[];
+  // 15-minute candles for the detail chart (96). The markets
+  // payload carries only 56 since the 2026-12-15 payload trim.
+  candles: DetailBar[];
   minuteError: string | null;
   kalshi: DetailKalshi | null;
   kalshiError: string | null;
@@ -418,11 +427,13 @@ export async function getDetail(symbol: string): Promise<DetailData | null> {
   const nowSec = Math.floor(now / 1000);
   const windowStart = Math.floor(nowSec / 900) * 900;
 
-  const [barsR, contractR, flipTimesR] = await Promise.allSettled([
-    fetchMinuteBars(entry, nowSec),
-    fetchContract(entry, nowSec),
-    getFlipTimes(symbol, windowStart),
-  ]);
+  const [barsR, contractR, flipTimesR, candlesR] =
+    await Promise.allSettled([
+      fetchMinuteBars(entry, nowSec),
+      fetchContract(entry, nowSec),
+      getFlipTimes(symbol, windowStart),
+      getSymbolCandles(symbol),
+    ]);
 
   const minuteBars = barsR.status === "fulfilled" ? barsR.value : [];
   const minuteError =
@@ -457,12 +468,50 @@ export async function getDetail(symbol: string): Promise<DetailData | null> {
     symbol,
     serverTime: now,
     windowStart,
-    minuteBars,
+    minuteBars: trimCandles(minuteBars, minuteBars.length),
+    candles: trimCandles(
+      candlesR.status === "fulfilled" ? (candlesR.value ?? []) : [],
+      DETAIL_WIRE_CANDLES,
+    ),
     minuteError,
-    kalshi,
+    kalshi: kalshi
+      ? {
+          ...kalshi,
+          // strike stays exact (distance math).
+          yesPrice: round2(kalshi.yesPrice),
+          yesBid: round2(kalshi.yesBid),
+          yesAsk: round2(kalshi.yesAsk),
+          volume: roundInt(kalshi.volume),
+        }
+      : null,
     kalshiError,
-    chance,
-    book,
+    chance: chance.map((c) => ({
+      t: c.t,
+      yes: round2(c.yes) ?? c.yes,
+      yesOpen: round2(c.yesOpen),
+      vol: roundInt(c.vol),
+    })),
+    book: book
+      ? {
+          ...book,
+          upAsks: book.upAsks.map((l) => ({
+            price: round2(l.price) ?? l.price,
+            qty: round2(l.qty) ?? l.qty,
+          })),
+          upBids: book.upBids.map((l) => ({
+            price: round2(l.price) ?? l.price,
+            qty: round2(l.qty) ?? l.qty,
+          })),
+          downAsks: book.downAsks.map((l) => ({
+            price: round2(l.price) ?? l.price,
+            qty: round2(l.qty) ?? l.qty,
+          })),
+          downBids: book.downBids.map((l) => ({
+            price: round2(l.price) ?? l.price,
+            qty: round2(l.qty) ?? l.qty,
+          })),
+        }
+      : null,
     bookError,
     flipTimes: flipTimesR.status === "fulfilled" ? flipTimesR.value : {},
   };

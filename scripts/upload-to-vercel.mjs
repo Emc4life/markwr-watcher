@@ -46,6 +46,7 @@ function listFiles() {
       p !== "scripts/test-scoreboard.ts" &&
       p !== "scripts/test-phase23.ts" &&
       p !== "scripts/test-golden.ts" &&
+      p !== "scripts/test-audit-fix.ts" &&
       !p.startsWith("scripts/fixtures/") &&
       p !== "scripts/upload-to-vercel.mjs" &&
       !p.endsWith(".png"), // icons are generated at build time

@@ -52,6 +52,7 @@ import {
   evaluateEdge,
   flipBucket,
   isCallLive,
+  isFinalKnown,
   isDelayedCommodity,
   kalshiSignal,
   liveCandles,
@@ -160,6 +161,10 @@ export interface EdgePending {
   // Per-series fee multiplier at firing time (paper P&L);
   // absent on rows recorded before 2026-12-15 → default 1.
   feeMultiplier?: number | null;
+  // Contract ticker, so finalize can reconstruct the final
+  // direction at the close (honesty fix 2026-12-15). Absent on
+  // pending rows recorded before then — resolved by lookup.
+  ticker?: string | null;
 }
 
 export function emptyState(): SharedLearningState {
@@ -333,6 +338,8 @@ export function aggregateStats(
 ): SharedStats {
   const perMarket: SharedStats["perMarket"] = {};
   let held = 0;
+  let heldTotal = 0;
+  let heldExcluded = 0;
   const accuracy: SharedStats["accuracy"] = {
     Weak: { right: 0, total: 0 },
     Medium: { right: 0, total: 0 },
@@ -343,11 +350,22 @@ export function aggregateStats(
   > = {};
   const recent: NonNullable<SharedStats["recent"]> = {};
   for (const o of state.outcomes) {
+    // Held/flipped counts only rows whose final direction was
+    // honestly recomputed at the close. Legacy edge rows (before
+    // 2026-12-15) wrote final = call direction by construction;
+    // counting them made "held" a tautology, so they are excluded
+    // here and reported as heldExcluded. Accuracy below still
+    // uses every row (first vs out was always honest).
     const pm = perMarket[o.s] ?? { held: 0, total: 0 };
-    pm.total += 1;
-    if (o.first === o.final) {
-      pm.held += 1;
-      held += 1;
+    if (isFinalKnown(o)) {
+      pm.total += 1;
+      heldTotal += 1;
+      if (o.first === o.final) {
+        pm.held += 1;
+        held += 1;
+      }
+    } else {
+      heldExcluded += 1;
     }
     perMarket[o.s] = pm;
     const b = accuracy[o.conf];
@@ -374,15 +392,16 @@ export function aggregateStats(
       conf: o.conf,
       flips: o.flips,
       flipAtMin: o.flipAtMin ?? null,
+      finalKnown: isFinalKnown(o),
       out: o.out,
     });
-    recent[o.s] = list.slice(-12);
+    recent[o.s] = list.slice(-10);
   }
   const satOutRecent: NonNullable<SharedStats["satOutRecent"]> = {};
   for (const r of state.satOutRecent ?? []) {
     const list = satOutRecent[r.s] ?? [];
     list.push({ w: r.w, flipRisk: r.flipRisk, reason: r.reason });
-    satOutRecent[r.s] = list.slice(-12);
+    satOutRecent[r.s] = list.slice(-10);
   }
   return {
     ok: true,
@@ -390,6 +409,8 @@ export function aggregateStats(
     updatedAt: state.updatedAt,
     total: state.outcomes.length,
     held,
+    heldTotal,
+    heldExcluded,
     perMarket,
     accuracy,
     perMarketAccuracy,
@@ -695,6 +716,7 @@ async function evaluateEdgeWindow(
         conf: a.strengthLabel as StrengthBucket,
         flipRisk: a.flipRisk,
         feeMultiplier,
+        ticker,
       };
       notes.push({
         symbol: m.symbol,
@@ -715,19 +737,122 @@ async function evaluateEdgeWindow(
   return changed;
 }
 
+export interface EdgeFinal {
+  final: CallDir;
+  flips: number;
+  flipAtMin: number | null;
+}
+
+/**
+ * Pure core of the edge final-direction reconstruction
+ * (unit-testable): direction at each minute mark after the edge
+ * call fired, rebuilt the same way flipMinuteFromHistory does —
+ * forming candle from 1-minute bars truncated at the mark, Kalshi
+ * signal at the mark, same analyze(). Final is the direction at
+ * minute 15 (closed candle + signal at the close); flips counts
+ * direction transitions from the call direction through the
+ * reconstructed minutes; flipAtMin is the first minute that
+ * differed from the call. Returns null when the close itself
+ * cannot be reconstructed (missing prior history, bars, or the
+ * minute-15 signal) — the caller then records final as unknown
+ * instead of dressing the call direction up as the final.
+ */
+export function edgeFinalFromHistory(args: {
+  windowStart: number;
+  priorCandles: Array<{ t: number; o: number; h: number; l: number; c: number; v: number | null }>;
+  closedCandle: { t: number; o: number; h: number; l: number; c: number; v: number | null };
+  bars: MinuteBar[];
+  signals: Map<number, KalshiSignal | null> | null;
+  hasContract: boolean;
+  callDir: CallDir;
+  edgeMinute: number;
+}): EdgeFinal | null {
+  const { windowStart: w, closedCandle, bars, signals, callDir } = args;
+  const prior = args.priorCandles.filter((c) => c.t < w);
+  if (prior.length < 30) return null;
+  let lastDir: CallDir = callDir;
+  let flips = 0;
+  let flipAtMin: number | null = null;
+  let final: CallDir | null = null;
+  for (let minute = args.edgeMinute + 1; minute <= 15; minute++) {
+    const forming =
+      minute === 15
+        ? closedCandle
+        : reconstructFormingCandle(bars, w, closedCandle.o, minute * 60);
+    if (!forming) continue;
+    const signal = args.hasContract
+      ? (signals?.get(minute) ?? null)
+      : null;
+    if (args.hasContract && !signal) continue;
+    const a = analyze([...prior.slice(-119), forming], signal, {
+      secondsRemaining: (15 - minute) * 60,
+    });
+    if (!a.ready || (a.direction !== "up" && a.direction !== "down")) {
+      continue;
+    }
+    const dir = a.direction as CallDir;
+    if (dir !== lastDir) {
+      flips += 1;
+      lastDir = dir;
+    }
+    if (flipAtMin == null && dir !== callDir) flipAtMin = minute;
+    if (minute === 15) final = dir;
+  }
+  if (final == null) return null;
+  return { final, flips, flipAtMin };
+}
+
+/** Default resolver: fetch the window's history and reconstruct. */
+async function resolveEdgeFinal(
+  entry: EdgePending,
+  candles: Array<{ t: number; o: number; h: number; l: number; c: number; v: number | null }>,
+  closedCandle: { t: number; o: number; h: number; l: number; c: number; v: number | null },
+): Promise<EdgeFinal | null> {
+  let ticker = entry.ticker ?? null;
+  if (!ticker) {
+    const look = await fetchKalshiTickerForWindow(entry.s, entry.w);
+    if (look.status !== "found") return null;
+    ticker = look.ticker;
+  }
+  const bars = await fetchMinuteBars(entry.s, entry.w, entry.w + 900);
+  if (!bars || bars.length === 0) return null;
+  const signals = await fetchKalshiMinuteSignals(entry.s, ticker, entry.w);
+  if (!signals) return null;
+  return edgeFinalFromHistory({
+    windowStart: entry.w,
+    priorCandles: candles,
+    closedCandle,
+    bars,
+    signals,
+    hasContract: true,
+    callDir: entry.dir,
+    edgeMinute: entry.minute,
+  });
+}
+
 /**
  * Finalizes fired edge calls whose windows closed: paper P&L per
  * contract (buy at ask, settle, minus fee) plus a WindowOutcome
- * row (kind "edge") so accuracy/Past Cycles include them. Ties or
- * missing candles drop without a row — never guessed.
+ * row (kind "edge") so accuracy/Past Cycles include them. The
+ * outcome's final direction is RECOMPUTED at the close from
+ * complete data (honesty fix 2026-12-15 — before it, final was
+ * written as the call direction and held/flipped was a
+ * tautology). When reconstruction is impossible the row is marked
+ * finalKnown: false and excluded from held/flipped counts.
+ * Ties or missing candles drop without a row — never guessed.
  */
-export function finalizeEdgePending(
+export async function finalizeEdgePending(
   state: SharedLearningState,
   symbol: string,
-  candles: Array<{ t: number; o: number; c: number }>,
+  candles: Array<{ t: number; o: number; h: number; l: number; c: number; v: number | null }>,
   nowSec: number,
   notes: TickNote[],
-): number {
+  resolveFinal: (
+    entry: EdgePending,
+    candles: Array<{ t: number; o: number; h: number; l: number; c: number; v: number | null }>,
+    closedCandle: { t: number; o: number; h: number; l: number; c: number; v: number | null },
+  ) => Promise<EdgeFinal | null> = resolveEdgeFinal,
+): Promise<number> {
   const pending = state.edgePending ?? {};
   let done = 0;
   for (const key of Object.keys(pending)) {
@@ -784,15 +909,19 @@ export function finalizeEdgePending(
       state.edgeCalls = [...(state.edgeCalls ?? []), record].slice(-2000);
       done += 1;
     }
+    const ef = await resolveFinal(entry, candles, closedCandle).catch(
+      () => null,
+    );
     const outcome: WindowOutcome = {
       s: entry.s,
       w: entry.w,
       first: entry.dir,
-      final: entry.dir,
+      final: ef?.final ?? entry.dir,
       conf: entry.conf,
       flip: flipBucket(entry.flipRisk),
-      flips: 0,
-      flipAtMin: null,
+      flips: ef?.flips ?? 0,
+      flipAtMin: ef?.flipAtMin ?? null,
+      finalKnown: ef != null,
       out,
       kind: "edge",
       edgeMinute: entry.minute,
@@ -806,7 +935,7 @@ export function finalizeEdgePending(
     }
     notes.push({
       symbol,
-      note: `edge window ${entry.w} finalized: ${entry.dir} ask ${entry.ask.toFixed(1)}¢, actual ${out}, paper ${pnlPts >= 0 ? "+" : ""}${pnlPts.toFixed(1)} pts`,
+      note: `edge window ${entry.w} finalized: ${entry.dir} ask ${entry.ask.toFixed(1)}¢, final ${ef ? ef.final : "unknown (history unavailable)"}, actual ${out}, paper ${pnlPts >= 0 ? "+" : ""}${pnlPts.toFixed(1)} pts`,
     });
   }
   state.edgePending = pending;
@@ -1096,7 +1225,7 @@ export async function recordTick(
       }
       // 4) Finalize fired edge calls (paper P&L) and complete
       //    scoreboard predictions whose window closed.
-      const edgeDone = finalizeEdgePending(
+      const edgeDone = await finalizeEdgePending(
         state,
         m.symbol,
         candles,
